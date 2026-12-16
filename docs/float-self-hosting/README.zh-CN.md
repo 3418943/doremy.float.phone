@@ -26,6 +26,11 @@
 
 evidence.json 是此次 Node 24、x64 的结果。18 项包含 1 组源码指纹检查。实际执行的是原始 TypeScript 路由、中间件、密码哈希、签名和会话逻辑；NextResponse、HTTP 监听、Supabase REST 与 RPC 由合成适配器提供，所有身份、口令、会话、激活码均为运行时测试值。缺 RPC 项只验证会走旧路径，不表示该路径合格。通过不等于 Next.js 已构建、数据库事务已实测、APK 可升级、已有用户数据可恢复或生产已经上线。
 
+## 后续演练
+
+- [自托管启动演练](./startup-rehearsal.zh-CN.md)：原版构建、实际本机服务、旧账号模拟登录及进程重启。
+- [备份与回退演练](./backup-rehearsal.zh-CN.md)：本地 ZIP 检查、隔离恢复及切换失败的处理。
+
 ## 代码与依据
 
 - [固定源码](https://github.com/3418943/doremy.float.phone/tree/d0104ef79e73a5dff29844f76f28aae038b41590)：package.json；scripts/local-next-server.mjs:37–46；lib/self-hosting.ts:1–5；middleware.ts:58–82；lib/server/account-auth.ts:42–61；app/api/auth/login/route.ts:64–100；docs/account-supabase.sql:63–115。
