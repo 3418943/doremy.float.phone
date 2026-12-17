@@ -28,6 +28,9 @@ evidence.json 是此次 Node 24、x64 的结果。18 项包含 1 组源码指纹
 
 ## 后续演练
 
+- [HTTPS 与会话隔离](../../tools/float-self-hosting/HTTPS-REHEARSAL.zh-CN.md)：临时证书验证、两个本地主机名的真实 Chromium 登录隔离及不缓存会话。
+- [备份还原对账](../../tools/float-self-hosting/RESTORE-INVENTORY.zh-CN.md)：先固定迁移范围，再独立比较源和恢复的清单；不能拿两个都缺表/文件的清单当成通过。
+
 - [旧账号与邀请码恢复](../../tools/float-self-hosting/ACCOUNT-RESTORE.zh-CN.md)：真实临时 PostgreSQL 上以合成数据验证恢复、并发与账号注册权限；不是现场迁移。
 
 - [账号模式打包演练](../../tools/float-self-hosting/README.zh-CN.md)：本机可重建，监听回环，模拟后端不可用时登录拒绝。依赖 Next.js 安全补丁版，未访问线上。
