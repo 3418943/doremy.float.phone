@@ -18,7 +18,7 @@ from zipfile import ZipFile
 SOURCES = {
     "lib/chat-db.ts": "a5c292abcbe1a5bada36e375972e0189e584a7c1",
     "lib/data-management/backup.ts": "2c3c19d90ca8ef63fcc170e5dbb4640e3a9a2d81",
-    "lib/data-management/idb.ts": "fadb2fb02862f595c95e1eadd4085345f6fc0a69",
+    "lib/data-management/idb.ts": "2f614cab1f8ca5d8b45346ac768ab5d6e375b1df",
     "lib/data-management/modules.ts": "58de05bd26114b03753213a6281e9e1367a4b6ec",
     "lib/data-management/serializers.ts": "b8e65e8091e5b5a9b181beca995c13a963bfd6c2",
     "lib/download-utils.ts": "9b590ef0a7d7bcd393d2666b3e837f71824f53a0",
@@ -467,6 +467,76 @@ def chromium_test(args, workspace, web):
                   and json.loads(row[1]["value"]) == expected,
                   "character repair dropped local KV metadata or its index entry")
             report.append("character_append_preserves_local_kv_metadata_and_index_entry")
+        # A browser ZIP can contain independent media-cache files. Missing-only
+        # must neither install that cache nor claim messages referencing it.
+        profile = workspace / "linked-media"
+        with launch() as context:
+            origin = visit(context, old)
+            dest = visit(context, new)
+            dest.evaluate("""() => {
+              const known = new Set();
+              const open = IDBFactory.prototype.open;
+              const close = IDBDatabase.prototype.close;
+              IDBFactory.prototype.open = function(...args) {
+                const req = open.apply(this, args);
+                if (args[0] === "AiPhoneMediaCacheDB") req.addEventListener(
+                  "success", () => { if (req.result) known.add(req.result); });
+                return req;
+              };
+              IDBDatabase.prototype.close = function(...args) {
+                known.delete(this);
+                return close.apply(this, args);
+              };
+              window.fixtureMediaOpenCount = () => known.size;
+            }""")
+            linked = origin.evaluate("floatDrill.makeLinkedZip()")
+            with ZipFile(BytesIO(bytes(linked))) as z:
+                check(any(name.startswith("media/") and name.endswith(".bin")
+                          for name in z.namelist()), "linked attachment fixture not backed up")
+            run_repair = '(zip) => floatDrill.repair(zip, {missingOnly:true}, ["chat"])'
+            result = dest.evaluate(run_repair, linked)
+            plain = {"rows": [None, None, None, None, "plain-text"], "cacheExists": False}
+            check(result["added"] == 2 and result["overwritten"] == 0
+                  and sum("本机缺少聊天附件" in e for e in result["errors"]) == 4
+                  and dest.evaluate("floatDrill.linkedState()") == plain,
+                  "repair wrote a dangling message, lost ordinary text or created the cache")
+            report.append("missing_only_does_not_write_dangling_chat_attachments_or_create_media_cache")
+
+            dest.evaluate('floatDrill.setLinkedAttachment("empty")')
+            result = dest.evaluate(run_repair, linked)
+            check(result["added"] == result["overwritten"] == 0
+                  and sum("本机缺少聊天附件" in e for e in result["errors"]) == 4
+                  and dest.evaluate("floatDrill.linkedState()") == dict(plain, cacheExists=True)
+                  and dest.evaluate("fixtureMediaOpenCount()") == 0,
+                  "repair accepted an empty attachment or corrupted an existing record")
+            report.append("missing_only_rejects_empty_target_attachment")
+
+            dest.evaluate("floatDrill.setLinkedAttachment()")
+            repaired = dest.evaluate(run_repair, linked)
+            complete = {"rows": ["linked-direct", "linked-generated", "linked-call",
+                                 "linked-multi", "plain-text"], "cacheExists": True}
+            check(not repaired["errors"] and repaired["added"] == 4 and repaired["overwritten"] == 0
+                  and dest.evaluate("floatDrill.linkedState()") == complete
+                  and dest.evaluate("fixtureMediaOpenCount()") == 0,
+                  "failed message IDs could not be repaired once the local attachment was restored")
+            report.append("same_zip_adds_prior_skips_once_local_attachment_exists")
+
+            dest.evaluate('floatDrill.setLinkedAttachment("delete")')
+            replay = dest.evaluate(run_repair, linked)
+            check(not replay["errors"] and replay["added"] == replay["overwritten"] == 0
+                  and dest.evaluate("floatDrill.linkedState()") == complete
+                  and origin.evaluate("floatDrill.linkedState()") == complete,
+                  "same IDs unexpectedly revalidated old media or modified records")
+            report.append("existing_chat_ids_are_not_revalidated_or_overwritten_by_repair")
+            next_version = dest.evaluate("""() => new Promise((resolve, reject) => {
+              const req = indexedDB.open("AiPhoneMediaCacheDB", 2);
+              req.onblocked = () => reject(Error("media_handle_leaked"));
+              req.onsuccess = () => { const version = req.result.version; req.result.close(); resolve(version); };
+              req.onerror = () => reject(req.error);
+            })""")
+            check(next_version == 2 and dest.evaluate("fixtureMediaOpenCount()") == 0,
+                  "media handles from repair interfered with normal version upgrade")
+            report.append("repair_releases_media_handles_and_permits_later_upgrade")
         check(not denied and not ui_errors and set(observed) == {o.split("//", 1)[1] for o in origins},
               "unexpected browser request or script error")
         report.append("only_two_loopback_origins_no_script_errors")

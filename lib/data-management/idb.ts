@@ -635,6 +635,18 @@ async function openRepairDb(source: IndexedDbSourceBackup): Promise<IDBDatabase 
   return open(1);
 }
 
+// These fields are Float's persisted chat references into a separate cache
+// database, not the content-hash binary references handled by the ZIP reader.
+// Do not interpret normal messages or arbitrary URLs as attachment references.
+function chatRepairAttachmentIds(message: Record<string, unknown>): string[] {
+  const media = isRecord(message.mediaData) ? message.mediaData : {};
+  const refs = [message.mediaUrl, media.imageGenerationMediaRef, media.callAudioRef,
+    ...(Array.isArray(media.imageRefs) ? media.imageRefs : [])];
+  const prefix = "media-store://";
+  return [...new Set(refs.flatMap((ref) =>
+    typeof ref === "string" && ref.startsWith(prefix) ? [ref.slice(prefix.length)] : []))];
+}
+
 // Only the explicit local recovery mode uses this. Existing "merge" intentionally
 // prefers backup list items with the same ID; cloud restore keeps that contract.
 async function appendMissingCharacters(raw: unknown): Promise<number> {
@@ -751,6 +763,7 @@ export async function importSource(
     result.errors.push(`无法打开 ${payload.dbName}`);
     return result;
   }
+  let repairMediaDb: Promise<IDBDatabase | null> | undefined;
   try {
     for (const storePayload of payload.stores) {
       if (missingOnly && !storePayload.records.length) continue;
@@ -769,10 +782,39 @@ export async function importSource(
         try {
           const record = storePayload.records[recordIndex];
           const key = await deserializeValue(record.key);
+          if (missingOnly) {
+            if (typeof key !== "string" || !key.trim()) throw new Error("记录 ID 缺失，未写入");
+            const local = db.transaction(storePayload.name, "readonly").objectStore(storePayload.name);
+            if (local.keyPath !== "id" || local.autoIncrement) throw new Error("本机数据结构不兼容，未写入");
+            // A prior local row wins, regardless of whether its old ZIP copy's
+            // attachment is readable. Re-check in the write transaction below.
+            if (await runRequest(local.getKey(key)) !== undefined) {
+              result.skipped += 1;
+              continue;
+            }
+          }
           const value = await deserializeValue(record.value, resolver);
           const hasKey = key !== undefined && key !== null;
-          if (missingOnly && (typeof key !== "string" || !key.trim() || !isRecord(value) || value.id !== key)) {
-            throw new Error("记录 ID 缺失或不一致，未写入");
+          if (missingOnly) {
+            if (!isRecord(value) || value.id !== key) throw new Error("记录 ID 不一致，未写入");
+            if (payload.dbName === "AiPhoneChatDB" && storePayload.name === "messages") {
+              const mediaIds = chatRepairAttachmentIds(value);
+              if (mediaIds.length) {
+                repairMediaDb ??= openDb("AiPhoneMediaCacheDB", undefined, (_db, tx) => {
+                  // An absent store is not ours to initialize in missing-only mode.
+                  tx?.abort();
+                }, { deadlineMs: 3_000 }).catch(() => null);
+                const mediaDb = await repairMediaDb;
+                if (mediaDb) mediaDb.onversionchange = () => mediaDb.close();
+                const missing = "本机缺少聊天附件，已跳过该消息；请保留原备份，先在独立副本完整恢复并核对附件";
+                if (!mediaDb?.objectStoreNames.contains("entries")) throw new Error(missing);
+                const entries = mediaDb.transaction("entries", "readonly").objectStore("entries");
+                if (entries.keyPath !== "id" || entries.autoIncrement) throw new Error(missing);
+                const attachments = await Promise.all(mediaIds.map((id) => runRequest(entries.get(id))));
+                if (attachments.some((entry, index) => !isRecord(entry) || entry.id !== mediaIds[index]
+                    || !(entry.blob instanceof Blob) || entry.blob.size === 0)) throw new Error(missing);
+              }
+            }
           }
           const transaction = db.transaction(storePayload.name, "readwrite");
           done = transactionDone(transaction);
@@ -813,6 +855,7 @@ export async function importSource(
     }
   } finally {
     db.close();
+    if (repairMediaDb) (await repairMediaDb)?.close();
   }
 
   return result;

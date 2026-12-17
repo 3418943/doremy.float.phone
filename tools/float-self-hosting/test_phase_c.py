@@ -92,9 +92,32 @@ def main():
                 for private in (owner, token, str(run), scope["freeze"], "图", "test-a",
                                 "app_users", "留言", "12345678901234567890"):
                     require(private.encode() not in p.stdout)
+                for private_id in json.loads(left.splitlines()[1])[1:]:
+                    require(str(private_id).encode() not in p.stdout)
                 passed.append(label)
 
             check("22_public_2_storage_4_buckets_no_objects", 0)
+            wrong_db = pg.sql(SOURCE, invoke("--sql", "restored").stdout).encode("utf-8") + b"\n"
+            check("same_database_queried_with_both_labels", 2, wrong_db)
+            start, origin, remainder = right.split(b"\n", 2)
+            _, boot, oid, cluster = json.loads(origin)
+            _, first_boot, first_oid, first_cluster = json.loads(left.splitlines()[1])
+            require(type(cluster) is int and cluster == first_cluster and boot == first_boot
+                    and oid != first_oid)
+            check("missing_database_marker", 2, start + b"\n" + remainder)
+            # Simulate restarts, coincident OIDs and roles without control access.
+            cases = [
+                ("bad_boot", True, oid, cluster, 2),
+                ("bad_oid", boot, 2**32, cluster, 2),
+                ("bad_cluster", boot, oid, False, 2),
+                ("same_db_after_restart", boot + 1, first_oid, cluster, 2),
+                ("different_cluster_same_boot_and_oid", boot, first_oid, cluster ^ 1, 0),
+                ("same_running_db_without_control", boot, first_oid, None, 2),
+                ("different_db_without_control", boot, oid, None, 0),
+            ]
+            for label, when, identity, system, code in cases:
+                marker = json.dumps(["origin", when, identity, system]).encode("ascii")
+                check(label, code, b"\n".join((start, marker, remainder)))
             observation["buckets"].pop("test-b")
             check("no_independent_empty_bucket_evidence", 2)
             observation["buckets"]["test-b"] = []
@@ -107,11 +130,13 @@ def main():
             check("same_media_root", 2, tree=source)
             # The restricted role only exists in this disposable test database.
             # RLS must stop the read rather than silently return zero rows.
-            pg.sql(TARGET, "GRANT SELECT ON public.activation_codes TO anon;")
+            pg.sql(TARGET, "REVOKE EXECUTE ON FUNCTION pg_catalog.pg_control_system() FROM PUBLIC;"
+                   "GRANT SELECT ON public.activation_codes TO anon;")
             restricted = pg.run("psql", "-wqAXt", "-v", "ON_ERROR_STOP=1", "-d", TARGET,
                                 content=b"SET ROLE anon;\n" + invoke("--sql", "restored").stdout,
                                 check=False)
             require(restricted.returncode != 0 and b"row-level security" in restricted.stderr)
+            require(json.loads(restricted.stdout.splitlines()[1]) == ["origin", boot, oid, None])
             check("restricted_reader_is_not_an_empty_table", 2, restricted.stdout)
             pg.sql(TARGET, "REVOKE SELECT ON public.activation_codes FROM anon;")
             (target / buckets[-1]).rmdir()

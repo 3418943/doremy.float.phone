@@ -156,7 +156,53 @@ async function repairState() {
   };
 }
 
+const linkedMediaDb = "AiPhoneMediaCacheDB";
+const linkedMediaId = "fixture-linked-media";
+const linkedRef = "media-store://" + linkedMediaId;
+const linkedCases = [
+  ["linked-direct", {mediaUrl: linkedRef}],
+  ["linked-generated", {mediaData: {imageGenerationMediaRef: linkedRef}}],
+  ["linked-call", {mediaData: {callAudioRef: linkedRef}}],
+  ["linked-multi", {mediaData: {imageRefs: [imageURL, linkedRef]}}],
+  ["plain-text", {content: linkedRef}],
+];
+
+async function setLinkedAttachment(mode = "write") {
+  const open = indexedDB.open(linkedMediaDb);
+  open.onupgradeneeded = () => open.result.createObjectStore("entries", {keyPath: "id"});
+  const db = await req(open);
+  try {
+    const tx = db.transaction("entries", "readwrite");
+    const commit = txDone(tx);
+    const store = tx.objectStore("entries");
+    if (mode === "delete") store.delete(linkedMediaId);
+    else store.put({id: linkedMediaId, mimeType: "image/png", mediaCategory: "image",
+      blob: new Blob([mode === "empty" ? "" : bytes], {type: "image/png"})});
+    await commit;
+  } finally { db.close(); }
+}
+
 window.floatDrill = {
+  setLinkedAttachment,
+  async makeLinkedZip() {
+    await seed();
+    await setLinkedAttachment();
+    const db = await req(indexedDB.open(chatDb));
+    try {
+      const tx = db.transaction(chatStore, "readwrite");
+      const commit = txDone(tx);
+      for (const [id, fields] of linkedCases) tx.objectStore(chatStore).add({...fixtures.message, ...fields, id});
+      await commit;
+    } finally { db.close(); }
+    const {blob} = await createBackupBlob(["chat"]);
+    return Array.from(new Uint8Array(await blob.arrayBuffer()));
+  },
+  async linkedState() {
+    return {
+      rows: (await Promise.all(linkedCases.map(async ([id]) => (await readChat(id))?.id ?? null))),
+      cacheExists: (await indexedDB.databases()).some(db => db.name === linkedMediaDb),
+    };
+  },
   repairSource, repairTarget, repairState,
   async repair(data, options = {missingOnly: true}, selected) {
     const blob = new Blob([Uint8Array.from(data)], {type: "application/zip"});

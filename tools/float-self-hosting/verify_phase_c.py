@@ -51,6 +51,21 @@ SET LOCAL intervalstyle = 'iso_8601';
 SET LOCAL bytea_output = 'hex';
 SET LOCAL extra_float_digits = 3;"""
     yield f"SELECT json_build_array('start','{side}','{freeze}');"
+    # A pair of correct labels can still point at the same running database.
+    # Use pg_control_system only when already allowed. Otherwise detect reuse
+    # in the same postmaster lifetime, not across restarts. Neither proves origin.
+    yield r"""SELECT has_function_privilege('pg_catalog.pg_control_system()', 'EXECUTE') AS can_read_cluster
+\gset
+\if :can_read_cluster
+SELECT (pg_control_system()).system_identifier AS float_cluster
+\gset
+\else
+\set float_cluster NULL
+\endif
+SELECT json_build_array('origin',
+    (extract(epoch FROM pg_postmaster_start_time()) * 1000000)::bigint, oid::bigint,
+    :float_cluster::bigint)
+FROM pg_database WHERE datname=current_database();"""
     # Inventory every public relation of these kinds, not just the expected list.
     # Unsupported table kinds, partitions, inherited tables and missing tables stop comparison.
     yield """SELECT json_build_array('catalog', json_agg(
@@ -178,6 +193,10 @@ def media(root, buckets, listed, secret, seen, expected, check_source):
 def collect(scope, side, rows, root, secret, seen, expected):
     freeze, tables, buckets = resources(scope)
     gate.require(next(rows) == ["start", side, freeze])
+    origin, boot_us, db_oid, cluster = next(rows)
+    gate.require(origin == "origin" and type(boot_us) is int and 0 < boot_us < 2**63
+                 and type(db_oid) is int and 0 < db_oid < 2**32
+                 and (cluster is None or (type(cluster) is int and 0 < cluster < 2**63)))
     catalog = next(rows)
     gate.require(catalog == ["catalog", [[t, "r", False] for t in tables]]
                  and all(record[2] is False for record in catalog[1]))
@@ -213,17 +232,26 @@ def collect(scope, side, rows, root, secret, seen, expected):
     gate.require(next(rows) == ["end", side, freeze] and has_account and observed == buckets)
     for bucket, parts in media(root, buckets, listed, secret, seen, expected, side == "source"):
         entries.append(entry(secret, freeze, "bucket:" + bucket, [], parts))
-    return {"format": "float-restore-inventory-v1", "side": side, "freeze": freeze,
-            "entries": entries}
+    return (boot_us, db_oid, cluster), {
+        "format": "float-restore-inventory-v1", "side": side, "freeze": freeze,
+        "entries": entries,
+    }
 
 
 def verify(scope, observation, stream, source_tree, restored_tree):
     expected = storage_witness(scope, observation)
     secret, seen = secrets.token_bytes(32), set()
     rows = stream_rows(stream)
-    left = collect(scope, "source", rows, source_tree, secret, seen, expected)
-    right = collect(scope, "restored", rows, restored_tree, secret, seen, expected)
+    source_origin, left = collect(scope, "source", rows, source_tree, secret, seen, expected)
+    restored_origin, right = collect(scope, "restored", rows, restored_tree, secret, seen, expected)
     gate.require(next(rows, None) is None)
+    left_boot, left_oid, left_cluster = source_origin
+    right_boot, right_oid, right_cluster = restored_origin
+    if left_oid == right_oid:
+        if left_cluster is not None and right_cluster is not None:
+            gate.require(left_cluster != right_cluster)
+        else:
+            gate.require(left_boot != right_boot)
     result = gate.compare(scope, left, right)
     # Keep the logging surface fixed even if the shared comparer evolves.
     gate.require(result["status"] in ("match", "mismatch"))
