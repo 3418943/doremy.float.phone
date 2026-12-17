@@ -20,7 +20,7 @@ import {
   type MediaCollector,
   type MediaResolver,
 } from "./serializers";
-import { kvEntries, kvGet, kvRemove, kvSetAsync } from "../kv-db";
+import { kvCommitImport, kvEntries, kvGet, kvRemove, kvSetAsync } from "../kv-db";
 
 type SourceStats = {
   records: number;
@@ -583,12 +583,38 @@ async function ensureStores(dbName: string, specs: StoreSpec[]): Promise<IDBData
   return db;
 }
 
+// Only the explicit local recovery mode uses this. Existing "merge" intentionally
+// prefers backup list items with the same ID; cloud restore keeps that contract.
+async function appendMissingCharacters(raw: unknown): Promise<number> {
+  const key = "ai_phone_characters_v1";
+  const current = kvGet(key);
+  const parse = (items: unknown): Array<{ id: string; name: string }> => {
+    if (!Array.isArray(items) || !items.every((item) =>
+      isRecord(item) && typeof item.id === "string" && item.id.trim() && typeof item.name === "string"
+    ) || new Set(items.map((item) => item.id)).size !== items.length) {
+      throw new Error("角色列表不完整或 ID 重复，未修改本机角色");
+    }
+    return items;
+  };
+  const existing = parse(JSON.parse(current ?? "[]"));
+  const ids = new Set(existing.map((card) => card.id));
+  const missing = parse(raw).filter((card) => !ids.has(card.id));
+  if (!missing.length) return 0;
+
+  // Append after the existing JSON elements without reserializing local cards.
+  const prefix = existing.length && current !== null ? current.trimEnd().slice(0, -1) + "," : "[";
+  await kvCommitImport(key, current, prefix + JSON.stringify(missing).slice(1));
+  return missing.length;
+}
+
 export async function importSource(
   payload: SourceBackup,
-  overwrite = false,
+  policy: boolean | "missing-only" = false,
   resolver?: MediaResolver,
   onProgress?: (done: number, total: number) => void,
 ): Promise<{ added: number; skipped: number; overwritten: number; errors: string[] }> {
+  const missingOnly = policy === "missing-only";
+  const overwrite = policy === true;
   const result = { added: 0, skipped: 0, overwritten: 0, errors: [] as string[] };
   const totalRecords = payload.type === "indexeddb"
     ? payload.stores.reduce((sum, store) => sum + store.records.length, 0)
@@ -626,6 +652,13 @@ export async function importSource(
       // 逐条兜底：以前整个循环包在一个 try 里，第一条出错后剩余记录全部
       // 静默丢弃——正是「恢复内容不全」的来源之一。
       try {
+        if (missingOnly) {
+          if (record.key !== "ai_phone_characters_v1") throw new Error("只补缺失仅接受角色卡列表");
+          const incoming = await deserializeValue(JSON.parse(record.value), resolver);
+          if (await appendMissingCharacters(incoming)) result.added += 1;
+          else result.skipped += 1;
+          continue;
+        }
         const incoming = await deserializeStorageString(record.value, resolver);
         const existing = kvGet(record.key);
         const exists = existing !== null;
@@ -682,9 +715,24 @@ export async function importSource(
           const key = await deserializeValue(record.key);
           const value = await deserializeValue(record.value, resolver);
           const hasKey = key !== undefined && key !== null;
+          if (missingOnly && (typeof key !== "string" || !key.trim() || !isRecord(value) || value.id !== key)) {
+            throw new Error("记录 ID 缺失或不一致，未写入");
+          }
           const transaction = db.transaction(storePayload.name, "readwrite");
           done = transactionDone(transaction);
           const store = transaction.objectStore(storePayload.name);
+          if (missingOnly) {
+            if (store.keyPath !== "id") throw new Error("本机数据结构不兼容，未写入");
+            if (await runRequest(store.getKey(key as IDBValidKey)) !== undefined) {
+              await done;
+              result.skipped += 1;
+            } else {
+              await runRequest(store.add(value));
+              await done;
+              result.added += 1;
+            }
+            continue;
+          }
           const existing = hasKey ? await runRequest(store.get(key as IDBValidKey)) : undefined;
           if (existing !== undefined && !overwrite) {
             await done;

@@ -175,7 +175,7 @@ try {
   const release = resolve(process.argv[2]);
   const meta = JSON.parse(readFileSync(join(release, 'float-release.json'), 'utf8'));
   assert(meta.scope === 'isolated-rehearsal' && meta.accountMode === true && meta.node === process.version);
-  assert(meta.inputDigest === '772aad7a931644ed1646783c47086179e7caecf8f40fd9f60a1d97b88003e6b0');
+  assert(meta.inputDigest === 'bd426924dccc4239f1952db0cc98a20802294e643af2d409d9a353c991407160');
   assert(hash(readFileSync(join(release, 'serve.mjs'))) ===
     '64fa2ae97d063d0264699a9726ce28253ff4a1a939d9686688839088f219659c');
   const {chromium} = createRequire(import.meta.url)('playwright');

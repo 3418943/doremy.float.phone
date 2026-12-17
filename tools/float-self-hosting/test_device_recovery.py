@@ -5,6 +5,7 @@ import contextlib
 import functools
 import hashlib
 import http.server
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -15,13 +16,13 @@ import threading
 from zipfile import ZipFile
 
 SOURCES = {
-    "lib/data-management/backup.ts": "d304c0ced5e72ee60a7630e0b5c11ed16c2e5221",
-    "lib/data-management/idb.ts": "3a62435291870efc9444fe5e07125e20b68ffec3",
+    "lib/data-management/backup.ts": "2c3c19d90ca8ef63fcc170e5dbb4640e3a9a2d81",
+    "lib/data-management/idb.ts": "2823a538dcf19bff4d99dd50448db7e674dd9028",
     "lib/data-management/modules.ts": "58de05bd26114b03753213a6281e9e1367a4b6ec",
     "lib/data-management/serializers.ts": "b8e65e8091e5b5a9b181beca995c13a963bfd6c2",
-    "lib/download-utils.ts": "f0aa1a32b97ee77eca963cb6f9949a3a23fe658f",
+    "lib/download-utils.ts": "9b590ef0a7d7bcd393d2666b3e837f71824f53a0",
     "lib/idb-open.ts": "5e6c24a14383b981b6b698edf65d0f1611d41a16",
-    "lib/kv-db.ts": "6952805fa0a18e587ac075502a1238ff7e4bbc29",
+    "lib/kv-db.ts": "dcaef859880a157181f8bbdf8d8a44d05b094081",
     "lib/memory-storage.ts": "32a9a4fbd3ae24d0c3660e207b7586b355ea31e2",
     "lib/memory-types.ts": "451991c265ac2c619cbe2877501476ef17be8d21",
     "lib/sha256-stream.ts": "fed50d58671a6c3ce86902c8ffa0b74c3ca72b20",
@@ -208,7 +209,54 @@ def chromium_test(args, workspace, web):
             check(replay == {"result": {"added": 0, "skipped": 7, "overwritten": 0, "errors": []},
                              "recordedSource": old}, "non-overwriting replay was not a no-op")
             check(newpage.evaluate("floatDrill.inspect()") == expected, "replay changed saved records")
-            report.append("non_overwriting_replay_preserves_changed_and_target_only_records")
+            report.append("merge_replay_preserves_changed_chat_and_target_only_records")
+            source_zip = oldpage.evaluate("floatDrill.repairSource()")
+            with ZipFile(BytesIO(bytes(source_zip))) as archive:
+                check("modules/settings/900.json" in archive.namelist(), "missing synthetic cloud fixture")
+            newpage.evaluate("floatDrill.repairTarget()")
+            before = newpage.evaluate("floatDrill.repairState()")
+            check(before["cards"][0]["name"] == "target-edit" and before["cloud"] is None,
+                  "unexpected initial repair state")
+            refused = newpage.evaluate("""async data => {
+              try { await floatDrill.repair(data, {missingOnly:true, overwrite:true}); return false; }
+              catch { return true; }
+            }""", source_zip)
+            check(refused and newpage.evaluate("floatDrill.repairState()") == before,
+                  "contradictory options must not write")
+            cards = newpage.evaluate('(bytes) => floatDrill.repair(bytes, {missingOnly:true}, ["characters"])',
+                                     source_zip)
+            card_state = dict(before, cards=before["cards"] + [{"id":"source-new", "name":"source-extra"}])
+            check(not cards["errors"] and cards["added"] == 1 and cards["overwritten"] == 0
+                  and newpage.evaluate("floatDrill.repairState()") == card_state,
+                  "character repair changed another module, existing card or target-only card")
+            report.append("repair_scoped_additions_and_contradictory_mode_rejection")
+            repaired = newpage.evaluate("(bytes) => floatDrill.repair(bytes)", source_zip)
+            full = dict(card_state, newChat=source["chat"]["content"],
+                        memories=[["fixture-memory","target-edit"], ["source-memory","source-extra"]])
+            check(not repaired["errors"] and repaired["added"] == 2 and repaired["overwritten"] == 0
+                  and newpage.evaluate("floatDrill.repairState()") == full,
+                  "repair replaced target, imported settings/credentials/jobs, or missed new records")
+            report.append("repair_preserves_local_edits_skips_settings_cloud_and_jobs")
+
+        with launch() as context:
+            newpage = visit(context, new)
+            check(newpage.evaluate("floatDrill.repairState()") == full, "repair lost after restart")
+            again = newpage.evaluate("(bytes) => floatDrill.repair(bytes)", source_zip)
+            check(not again["errors"] and again["added"] == again["overwritten"] == 0
+                  and newpage.evaluate("floatDrill.repairState()") == full, "repair duplicated history")
+            report.append("repair_survives_restart_and_replay")
+            # Old merge intentionally prefers same-ID backup card; only the new repair protects it.
+            merge = newpage.evaluate('(bytes) => floatDrill.repair(bytes, {overwrite:false}, ["characters"])',
+                                     source_zip)
+            merged = dict(full, cards=source["cards"] + full["cards"][1:])
+            check(merge["overwritten"] == 1 and newpage.evaluate("floatDrill.repairState()") == merged,
+                  "legacy merge preference changed")
+            overwrite = newpage.evaluate('(bytes) => floatDrill.repair(bytes, {overwrite:true}, ["characters"])',
+                                         source_zip)
+            check(overwrite["overwritten"] == 1 and newpage.evaluate("floatDrill.repairState()")
+                  == dict(full, cards=[merged["cards"][0],merged["cards"][-1]]),
+                  "legacy overwrite preference changed")
+            report.append("legacy_merge_and_overwrite_remain_explicit")
         check(not denied and not ui_errors and set(observed) == {o.split("//", 1)[1] for o in origins},
               "unexpected browser request or script error")
         report.append("only_two_loopback_origins_no_script_errors")

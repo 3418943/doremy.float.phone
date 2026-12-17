@@ -37,13 +37,13 @@ function txDone(tx) {
   });
 }
 
-async function readChat() {
+async function readChat(id = fixtures.message.id) {
   if (!(await indexedDB.databases()).some((db) => db.name === chatDb)) return null;
   const db = await req(indexedDB.open(chatDb));
   try {
     if (!db.objectStoreNames.contains(chatStore)) return null;
     const store = db.transaction(chatStore).objectStore(chatStore);
-    return await req(store.get(fixtures.message.id)) ?? null;
+    return await req(store.get(id)) ?? null;
   } finally {
     db.close();
   }
@@ -114,7 +114,54 @@ async function inspect() {
   };
 }
 
+const cloudKey = "ai_phone_cloud_backup_config_v1";
+const taskKey = "ai_phone_timed_wake_schedules_v1";
+
+async function repairSource() {
+  await kvReady();
+  await kvSetAsync(charKey, JSON.stringify([fixtures.character, {id: "source-new", name: "source-extra"}]));
+  await kvSetAsync(cloudKey, JSON.stringify({fixture: "source-only"}));
+  await kvSetAsync(taskKey, JSON.stringify(["source-task"]));
+  await saveMemoryEntry({...fixtures.memory, id: "source-memory", content: "source-extra"});
+  const db = await req(indexedDB.open(chatDb));
+  try {
+    const tx = db.transaction(chatStore, "readwrite");
+    const commit = txDone(tx);
+    tx.objectStore(chatStore).add({...fixtures.message, id: "source-message"});
+    await commit;
+  } finally {
+    db.close();
+  }
+  const {blob} = await createBackupBlob(undefined, {includeCloudCredentials: true});
+  return Array.from(new Uint8Array(await blob.arrayBuffer()));
+}
+
+async function repairTarget() {
+  await kvReady();
+  await kvSetAsync(charKey, JSON.stringify([{...fixtures.character, name: "target-edit"},
+                                           {id: "target-new", name: "target-extra"}]));
+  await saveMemoryEntry({...fixtures.memory, content: "target-edit"});
+  await kvSetAsync(settingsKey, JSON.stringify({enabled: true}));
+  localStorage.setItem(flagsKey, "target-marker");
+}
+
+async function repairState() {
+  await kvReady();
+  const state = await inspect();
+  return {
+    cards: state.cards, existingChat: state.chat?.content,
+    newChat: (await readChat("source-message"))?.content ?? null,
+    memories: state.memory.map(({id, content}) => [id, content]).sort(),
+    settings: state.settings, marker: state.marker, cloud: kvGet(cloudKey), tasks: kvGet(taskKey),
+  };
+}
+
 window.floatDrill = {
+  repairSource, repairTarget, repairState,
+  async repair(data, options = {missingOnly: true}, selected) {
+    const blob = new Blob([Uint8Array.from(data)], {type: "application/zip"});
+    return importBackupBlob(blob, selected, options);
+  },
   seed,
   inspect,
   async targetOnly() {

@@ -16,7 +16,7 @@ const inputPaths = [
   'scripts', 'styles', 'supabase/functions', 'tools/weixin-local-assistant',
   'docs/personal-push-supabase.sql',
 ];
-const inputDigest = '772aad7a931644ed1646783c47086179e7caecf8f40fd9f60a1d97b88003e6b0';
+const inputDigest = 'bd426924dccc4239f1952db0cc98a20802294e643af2d409d9a353c991407160';
 const hash = value => createHash('sha256').update(value).digest('hex');
 const fail = what => { throw new Error(what); };
 
