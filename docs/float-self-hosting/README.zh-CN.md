@@ -28,6 +28,8 @@ evidence.json 是此次 Node 24、x64 的结果。18 项包含 1 组源码指纹
 
 ## 后续演练
 
+- [旧账号与邀请码恢复](../../tools/float-self-hosting/ACCOUNT-RESTORE.zh-CN.md)：真实临时 PostgreSQL 上以合成数据验证恢复、并发与账号注册权限；不是现场迁移。
+
 - [账号模式打包演练](../../tools/float-self-hosting/README.zh-CN.md)：本机可重建，监听回环，模拟后端不可用时登录拒绝。依赖 Next.js 安全补丁版，未访问线上。
 - [托管服务边界](./service-boundaries.zh-CN.md)：旧账号恢复、网页/API 搬迁、整体退出托管分开验收。
 

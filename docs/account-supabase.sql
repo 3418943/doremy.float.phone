@@ -63,6 +63,9 @@ alter table public.app_sessions enable row level security;
 -- Atomic registration: claim an activation code and create the account in one
 -- transaction. The activation code row is locked (FOR UPDATE) so two concurrent
 -- first-time registrations with the same code cannot both succeed past max_uses.
+-- Keep the function definition and ACL changes atomic, including in a larger migration.
+do $float_registration_setup$
+begin
 create or replace function public.app_register_account(
   p_id text,
   p_username text,
@@ -73,7 +76,7 @@ create or replace function public.app_register_account(
 returns public.app_users
 language plpgsql
 security definer
-set search_path = public
+set search_path = pg_catalog, pg_temp
 as $$
 declare
   v_code public.activation_codes;
@@ -120,6 +123,12 @@ begin
   return v_user;
 end;
 $$;
+revoke execute on function public.app_register_account(text, text, text, text, text)
+  from public, anon, authenticated;
+grant execute on function public.app_register_account(text, text, text, text, text)
+  to service_role;
+end;
+$float_registration_setup$;
 
 -- Example activation code. Change this before public release.
 -- insert into public.activation_codes (code, label, max_uses)
