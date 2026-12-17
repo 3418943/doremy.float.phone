@@ -583,37 +583,56 @@ async function ensureStores(dbName: string, specs: StoreSpec[]): Promise<IDBData
   return db;
 }
 
-// ZIP repair imports data, never schema. Open without a version: an existing
-// database keeps all its stores/indexes unchanged, even if they are incomplete.
-// Only a brand new database is initialized. Match chat-db.ts and memory-storage.ts;
-// their normal app openers remain responsible for upgrades.
+// ZIP repair imports data, never schema. Match chat-db.ts and memory-storage.ts.
+// Existing stores and indexes stay untouched, even if they are incomplete.
 const REPAIR_CHAT_STORES = new Map([
   ["messages", ["sessionId", "createdAt"]],
   ["sessions", ["contactId"]],
   ["contacts", ["characterId"]],
 ]);
 
-function openRepairDb(source: IndexedDbSourceBackup): Promise<IDBDatabase | null> {
+async function openRepairDb(source: IndexedDbSourceBackup): Promise<IDBDatabase | null> {
   const chat = source.dbName === "AiPhoneChatDB";
   if ((!chat && source.dbName !== MEMORY_DB_NAME) || source.stores.some((store) =>
     (chat ? !REPAIR_CHAT_STORES.has(store.name) : store.name !== MEMORY_STORE_NAME)
     || store.keyPath !== "id" || store.autoIncrement !== false
-  )) return Promise.resolve(null);
-  return openDb(source.dbName, undefined, (db, tx, oldVersion) => {
-    if (oldVersion !== 0) {
-      tx?.abort();
-      return;
-    }
-    if (chat) {
-      for (const [name, indexes] of REPAIR_CHAT_STORES) {
-        const store = db.createObjectStore(name, { keyPath: "id" });
-        for (const key of indexes) store.createIndex(key, key);
+  )) return null;
+
+  const open = async (expected: 0 | 1) => {
+    let waiting = true;
+    let initialized = false;
+    const db = await openDb(source.dbName, expected === 0 ? undefined : 2, (target, tx, oldVersion) => {
+      // A blocked request may fire after we have reported failure. Never let it
+      // mutate a database later. Recheck emptiness inside the exclusive upgrade.
+      if (!waiting || oldVersion !== expected || target.objectStoreNames.length !== 0) {
+        tx?.abort();
+        return;
       }
-    } else {
-      const store = db.createObjectStore(MEMORY_STORE_NAME, { keyPath: "id" });
-      ensureKnownStoreIndexes(MEMORY_DB_NAME, store);
+      if (chat) {
+        for (const [name, indexes] of REPAIR_CHAT_STORES) {
+          const store = target.createObjectStore(name, { keyPath: "id" });
+          for (const key of indexes) store.createIndex(key, key);
+        }
+      } else {
+        const store = target.createObjectStore(MEMORY_STORE_NAME, { keyPath: "id" });
+        ensureKnownStoreIndexes(MEMORY_DB_NAME, store);
+      }
+      initialized = true;
+    }, { deadlineMs: 3_000 });
+    waiting = false;
+    if (expected === 1 && !initialized) {
+      db?.close(); // Another opener reached v2 before us. Do not write into it.
+      return null;
     }
-  });
+    return db;
+  };
+
+  const db = await open(0);
+  // Settings export and storage statistics open unused DBs without a version,
+  // leaving v1 with zero stores. Only this inert placeholder needs one bump.
+  if (!db || db.version !== 1 || db.objectStoreNames.length !== 0) return db;
+  db.close();
+  return open(1);
 }
 
 // Only the explicit local recovery mode uses this. Existing "merge" intentionally

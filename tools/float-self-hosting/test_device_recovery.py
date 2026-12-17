@@ -18,7 +18,7 @@ from zipfile import ZipFile
 SOURCES = {
     "lib/chat-db.ts": "a5c292abcbe1a5bada36e375972e0189e584a7c1",
     "lib/data-management/backup.ts": "2c3c19d90ca8ef63fcc170e5dbb4640e3a9a2d81",
-    "lib/data-management/idb.ts": "1c1cb3b421f5ccc3ec892292262e0a102e11f925",
+    "lib/data-management/idb.ts": "fadb2fb02862f595c95e1eadd4085345f6fc0a69",
     "lib/data-management/modules.ts": "58de05bd26114b03753213a6281e9e1367a4b6ec",
     "lib/data-management/serializers.ts": "b8e65e8091e5b5a9b181beca995c13a963bfd6c2",
     "lib/download-utils.ts": "9b590ef0a7d7bcd393d2666b3e837f71824f53a0",
@@ -62,8 +62,8 @@ def check(ok, stage):
         raise RuntimeError(stage)
 
 
-def with_legacy_indexes(data):
-    """Same records, but metadata from a different application schema."""
+def with_legacy_indexes(data, *, no_rows=False):
+    """Use legacy index metadata with all original records, or no DB records."""
     target = BytesIO()
     changed = set()
     with ZipFile(BytesIO(bytes(data))) as source, ZipFile(target, "w") as out:
@@ -75,6 +75,8 @@ def with_legacy_indexes(data):
                     if db.get("dbName") not in ("AiPhoneChatDB", "ai_phone_memory_db_v1"):
                         continue
                     for store in db["stores"]:
+                        if no_rows:
+                            store["records"] = []
                         if store["name"] not in ("messages", "memories"):
                             continue
                         # Include both valid-but-unrelated and malformed specifications.
@@ -325,6 +327,14 @@ def chromium_test(args, workspace, web):
         with launch() as context:
             cold = visit(context, new)
             scoped = '(zip) => floatDrill.repair(zip, {missingOnly:true}, ["chat", "memory"])'
+            empty_zip = with_legacy_indexes(source_zip, no_rows=True)
+            db_names = 'async () => (await indexedDB.databases()).map(db => db.name).sort()'
+            before = cold.evaluate(db_names)
+            empty = cold.evaluate(scoped, empty_zip)
+            check("AiPhoneChatDB" not in before and "ai_phone_memory_db_v1" not in before
+                  and not empty["errors"] and empty["added"] == empty["overwritten"] == 0
+                  and cold.evaluate(db_names) == before, "empty repair created a database")
+            report.append("empty_repair_does_not_create_absent_databases")
             result = cold.evaluate(scoped, legacy)
             check(not result["errors"] and result["added"] == 4 and result["overwritten"] == 0,
                   "clean repair did not restore both chat and both memory records")
@@ -374,6 +384,49 @@ def chromium_test(args, workspace, web):
                   and storage_schema(incomplete) == before,
                   "repair upgraded incomplete schemas or failed to report a skipped store")
             report.append("incomplete_local_schemas_not_upgraded_partial_result_reported")
+        # Settings runs export/size checks before repair. On a never-used device
+        # those reads can leave uninitialized version-1, zero-store placeholders.
+        profile = workspace / "after-export"
+        with launch() as context:
+            blank = visit(context, new)
+            blank.evaluate("floatDrill.makeZip()")
+            before = storage_schema(blank)
+            check(all(meta == {"version": 1, "stores": {}} for meta in before.values()),
+                  "export did not leave the expected uninitialized databases")
+            empty = blank.evaluate(scoped, empty_zip)
+            check(not empty["errors"] and empty["added"] == empty["overwritten"] == 0
+                  and storage_schema(blank) == before, "empty repair upgraded unused databases")
+            report.append("empty_repair_does_not_upgrade_placeholders")
+            first = blank.evaluate(scoped, legacy)
+            seeded = storage_schema(blank)
+            check(not first["errors"] and first["added"] == 4
+                  and all(seeded[name] == {"version": 2, "stores": schema[name]["stores"]} for name in schema),
+                  "pre-repair export prevented recovery of an unused database")
+            repeat = blank.evaluate(scoped, legacy)
+            check(not repeat["errors"] and repeat["added"] == repeat["overwritten"] == 0
+                  and storage_schema(blank) == seeded,
+                  "replay after an export changed the initialized schema")
+            report.append("repair_after_first_export_initializes_only_empty_placeholders_once")
+
+            held = visit(context, old)
+            held.evaluate("floatDrill.makeZip()")
+            before = storage_schema(held)
+            held.evaluate("""() => new Promise((resolve, reject) => {
+              const req = indexedDB.open("AiPhoneChatDB");
+              req.onsuccess = () => { window.heldDb = req.result; resolve(); };
+              req.onerror = () => reject(req.error);
+            })""")
+            try:
+                blocked = held.evaluate('(zip) => floatDrill.repair(zip, {missingOnly:true}, ["chat"])',
+                                        legacy)
+            finally:
+                held.evaluate("window.heldDb.close()")
+            # The new inspection queues behind the abandoned upgrade request,
+            # so a late schema mutation after releasing the blocker is observable.
+            check(blocked["errors"] and blocked["added"] == 0 and storage_schema(held) == before,
+                  "blocked repair mutated an empty database after returning")
+            report.append("blocked_placeholder_upgrade_cannot_modify_schema_later")
+
         # A forward-compatible local KV row can carry metadata indexed by a newer
         # app. Appending a character may replace the value, not the rest of the row.
         profile = workspace / "future-kv"
