@@ -28,6 +28,9 @@ evidence.json 是此次 Node 24、x64 的结果。18 项包含 1 组源码指纹
 
 ## 后续演练
 
+- [账号模式打包演练](../../tools/float-self-hosting/README.zh-CN.md)：本机可重建，监听回环，模拟后端不可用时登录拒绝。依赖 Next.js 安全补丁版，未访问线上。
+- [托管服务边界](./service-boundaries.zh-CN.md)：旧账号恢复、网页/API 搬迁、整体退出托管分开验收。
+
 - [自托管启动演练](./startup-rehearsal.zh-CN.md)：原版构建、实际本机服务、旧账号模拟登录及进程重启。
 - [备份与回退演练](./backup-rehearsal.zh-CN.md)：本地 ZIP 检查、隔离恢复及切换失败的处理。
 
