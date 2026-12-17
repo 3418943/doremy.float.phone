@@ -1,13 +1,14 @@
 import json
+import hashlib
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from zipfile import ZipFile
+from zipfile import ZipFile, ZIP_DEFLATED
 
-from backup_manifest_check import MODULES
+from backup_manifest_check import MODULES, SOURCES
 
 
 class CheckBackup(unittest.TestCase):
@@ -58,6 +59,116 @@ class CheckBackup(unittest.TestCase):
             with self.subTest(fields=fields):
                 self.assertEqual(self.run_case(**fields).returncode, 2)
         self.assertEqual(self.run_case(missing_manifest=True).returncode, 2)
+
+
+
+class CheckDeep(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.files = {}
+        self.entries = []
+        self.media = b"fixture-media"
+        self.ref = hashlib.sha256(self.media).hexdigest()
+        self.path = "media/" + self.ref + ".bin"
+        self.files[self.path] = self.media
+        self.marker = {"__aiPhoneMediaRef": True, "ref": self.ref,
+                       "mimeType": "image/png", "encoding": "blob"}
+        for module, kinds in SOURCES.items():
+            size = 0
+            for i, kind in enumerate(kinds):
+                if kind in ("kv", "localStorage"):
+                    value = json.dumps({"links": [self.marker, self.marker]})
+                    source = {"type": kind, "records": [{"key": "key", "value": value}]}
+                else:
+                    source = {"type": "indexeddb", "dbName": kind, "stores": [
+                        {"name": "fixture", "records": [{"key": 1, "value": self.marker}]}]}
+                raw = json.dumps({"moduleId": module, "sources": [source]}).encode()
+                self.files[f"modules/{module}/{i:03}.json"] = raw
+                size += len(raw) + len(self.media)
+            self.entries.append({"id": module, "records": len(kinds), "bytes": size, "label": module})
+        self.manifest = {
+            "version": 2, "format": "ai-phone-backup", "createdAt": "2026-12-17T00:00:00.000Z",
+            "origin": "secret-test-origin", "modules": self.entries,
+            "totalRecords": sum(m["records"] for m in self.entries),
+            "totalBytes": sum(m["bytes"] for m in self.entries),
+        }
+
+    def check(self, code=2, deep=True):
+        path = Path(self.tmp.name) / "private-test.zip"
+        with ZipFile(path, "w", compression=ZIP_DEFLATED) as archive:
+            for name, data in self.files.items():
+                archive.writestr(name, data)
+            archive.writestr("manifest.json", json.dumps(self.manifest))
+        p = subprocess.run([sys.executable, "-I", "-B",
+                            str(Path(__file__).with_name("backup_manifest_check.py")),
+                            *(["--deep"] if deep else []), str(path)],
+                           capture_output=True, text=True, check=False,
+                           env=os.environ | {"PYTHONIOENCODING": "utf-8"})
+        for needle in (self.ref, "secret-test-origin", str(path), "private-test",
+                       "private-value", "fixture-media", "Traceback"):
+            self.assertNotIn(needle, p.stdout + p.stderr)
+        self.assertEqual(p.returncode, code, p.stdout + p.stderr)
+
+    def test_media_deduplicated_in_module_and_across_sources(self):
+        self.check(0)
+
+    def test_optional_local_cloud_connection(self):
+        raw = json.dumps({"moduleId": "settings", "sources": [{"type": "kv", "records": [
+            {"key": "fixture", "value": "private-value"}]}]}).encode()
+        self.files["modules/settings/900.json"] = raw
+        entry = next(m for m in self.entries if m["id"] == "settings")
+        entry["records"] += 1
+        entry["bytes"] += len(raw)
+        self.manifest["totalRecords"] += 1
+        self.manifest["totalBytes"] += len(raw)
+        self.check(0)
+
+    def test_missing_one_source_not_whole_module(self):
+        del self.files["modules/chat/002.json"]
+        self.check(0, deep=False)
+        self.check()
+
+    def test_same_size_wrong_media_and_missing_media(self):
+        self.files[self.path] = b"x" * len(self.media)
+        self.check(0, deep=False)
+        self.check()
+        del self.files[self.path]
+        self.check()
+
+    def test_unknown_file(self):
+        self.files["modules/chat/420.json"] = b"private-value"
+        self.check()
+
+    def test_failed_database_read_and_broken_source(self):
+        path = "modules/chat/000.json"
+        obj = json.loads(self.files[path])
+        obj["sources"][0]["error"] = "private-value"
+        self.files[path] = json.dumps(obj).encode()
+        self.check()
+        self.files[path] = b"private-value"
+        self.check()
+
+    def test_wrong_module_and_db_of_same_length(self):
+        path = "modules/chat/000.json"
+        self.files[path] = self.files[path].replace(b"AiPhoneChatDB", b"AiPhoneXXXXDB")
+        self.check()
+        self.files[path] = self.files[path].replace(b"AiPhoneXXXXDB", b"AiPhoneChatDB").replace(b"chat", b"xxxx")
+        self.check()
+
+    def test_counts_and_bytes(self):
+        for field in ("totalRecords", "totalBytes"):
+            self.manifest[field] += 1
+            self.check()
+            self.manifest[field] -= 1
+        self.entries[0]["records"] += 1
+        self.manifest["totalRecords"] += 1
+        self.check()
+
+    def test_kv_embedded_ref_without_blob(self):
+        key = "modules/characters/000.json"
+        self.files[key] = self.files[key].replace(self.ref.encode(), b"f" * 64)
+        self.check()
 
 
 if __name__ == "__main__":
