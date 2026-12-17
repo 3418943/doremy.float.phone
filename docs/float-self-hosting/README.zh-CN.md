@@ -28,6 +28,9 @@ evidence.json 是此次 Node 24、x64 的结果。18 项包含 1 组源码指纹
 
 ## 后续演练
 
+- [实际恢复后的独立清单](../../tools/float-self-hosting/RESTORE-MATERIALIZED.zh-CN.md)：真实临时 PostgreSQL 和独立对象副本，验证同数改内容、改一个字节、重命名和缺整桶都被拒绝。
+- [回切三方对账](../../tools/float-self-hosting/CUTBACK-INVENTORY.zh-CN.md)：冻结基线、旧端和新端分开核对，遇不明修改或删除先保全数据，不回填或切站。
+
 - [HTTPS 与会话隔离](../../tools/float-self-hosting/HTTPS-REHEARSAL.zh-CN.md)：临时证书验证、两个本地主机名的真实 Chromium 登录隔离及不缓存会话。
 - [备份还原对账](../../tools/float-self-hosting/RESTORE-INVENTORY.zh-CN.md)：先固定迁移范围，再独立比较源和恢复的清单；不能拿两个都缺表/文件的清单当成通过。
 
