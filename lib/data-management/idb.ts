@@ -151,7 +151,7 @@ export function deleteDatabase(dbName: string): Promise<void> {
 async function openDb(
   dbName: string,
   version?: number,
-  upgrade?: (db: IDBDatabase, tx: IDBTransaction | null) => void,
+  upgrade?: (db: IDBDatabase, tx: IDBTransaction | null, oldVersion: number) => void,
   opts: { blockedGraceMs?: number; deadlineMs?: number } = {},
 ): Promise<IDBDatabase | null> {
   if (!hasIndexedDb()) return null;
@@ -176,7 +176,7 @@ async function openDb(
     if (opts.deadlineMs && opts.deadlineMs > 0) {
       deadlineTimer = setTimeout(() => settle(null), opts.deadlineMs);
     }
-    request.onupgradeneeded = () => upgrade?.(request.result, request.transaction);
+    request.onupgradeneeded = (event) => upgrade?.(request.result, request.transaction, event.oldVersion);
     request.onsuccess = () => settle(request.result);
     request.onerror = () => settle(null);
     // blocked ≠ 失败：持有旧连接的页面随时可能松手（Dexie 等库收到 versionchange
@@ -583,6 +583,39 @@ async function ensureStores(dbName: string, specs: StoreSpec[]): Promise<IDBData
   return db;
 }
 
+// ZIP repair imports data, never schema. Open without a version: an existing
+// database keeps all its stores/indexes unchanged, even if they are incomplete.
+// Only a brand new database is initialized. Match chat-db.ts and memory-storage.ts;
+// their normal app openers remain responsible for upgrades.
+const REPAIR_CHAT_STORES = new Map([
+  ["messages", ["sessionId", "createdAt"]],
+  ["sessions", ["contactId"]],
+  ["contacts", ["characterId"]],
+]);
+
+function openRepairDb(source: IndexedDbSourceBackup): Promise<IDBDatabase | null> {
+  const chat = source.dbName === "AiPhoneChatDB";
+  if ((!chat && source.dbName !== MEMORY_DB_NAME) || source.stores.some((store) =>
+    (chat ? !REPAIR_CHAT_STORES.has(store.name) : store.name !== MEMORY_STORE_NAME)
+    || store.keyPath !== "id" || store.autoIncrement !== false
+  )) return Promise.resolve(null);
+  return openDb(source.dbName, undefined, (db, tx, oldVersion) => {
+    if (oldVersion !== 0) {
+      tx?.abort();
+      return;
+    }
+    if (chat) {
+      for (const [name, indexes] of REPAIR_CHAT_STORES) {
+        const store = db.createObjectStore(name, { keyPath: "id" });
+        for (const key of indexes) store.createIndex(key, key);
+      }
+    } else {
+      const store = db.createObjectStore(MEMORY_STORE_NAME, { keyPath: "id" });
+      ensureKnownStoreIndexes(MEMORY_DB_NAME, store);
+    }
+  });
+}
+
 // Only the explicit local recovery mode uses this. Existing "merge" intentionally
 // prefers backup list items with the same ID; cloud restore keeps that contract.
 async function appendMissingCharacters(raw: unknown): Promise<number> {
@@ -689,8 +722,9 @@ export async function importSource(
     return result;
   }
 
-  // Create every store the payload needs in ONE version bump, then write each.
-  const db = await ensureStores(
+  // Only legacy merge/overwrite are allowed to recreate the backup's stores.
+  if (missingOnly && !totalRecords) return result;
+  const db = missingOnly ? await openRepairDb(payload) : await ensureStores(
     payload.dbName,
     payload.stores.map((s) => ({ name: s.name, keyPath: s.keyPath, autoIncrement: s.autoIncrement, indexes: s.indexes })),
   );
@@ -700,10 +734,13 @@ export async function importSource(
   }
   try {
     for (const storePayload of payload.stores) {
+      if (missingOnly && !storePayload.records.length) continue;
       if (!db.objectStoreNames.contains(storePayload.name)) {
         // 升级被其它连接挡住又等不到 → 该 store 建不出来。一次性上报清楚，
         // 而不是对每条记录抛一个 NotFoundError。
-        result.errors.push(`${payload.dbName}.${storePayload.name}: 数据库被其它页面占用，无法创建该对象仓库，已跳过 ${storePayload.records.length} 条（请关闭其它标签页后重试）`);
+        result.errors.push(missingOnly
+          ? `${payload.dbName}.${storePayload.name}: 本机缺少数据表，补缺不改表结构，已跳过 ${storePayload.records.length} 条。请先使用应用初始化该模块。`
+          : `${payload.dbName}.${storePayload.name}: 数据库被其它页面占用，无法创建该对象仓库，已跳过 ${storePayload.records.length} 条（请关闭其它标签页后重试）`);
         doneRecords += storePayload.records.length;
         onProgress?.(doneRecords, totalRecords);
         continue;
@@ -722,7 +759,7 @@ export async function importSource(
           done = transactionDone(transaction);
           const store = transaction.objectStore(storePayload.name);
           if (missingOnly) {
-            if (store.keyPath !== "id") throw new Error("本机数据结构不兼容，未写入");
+            if (store.keyPath !== "id" || store.autoIncrement) throw new Error("本机数据结构不兼容，未写入");
             if (await runRequest(store.getKey(key as IDBValidKey)) !== undefined) {
               await done;
               result.skipped += 1;

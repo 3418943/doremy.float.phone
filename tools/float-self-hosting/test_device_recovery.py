@@ -16,13 +16,14 @@ import threading
 from zipfile import ZipFile
 
 SOURCES = {
+    "lib/chat-db.ts": "a5c292abcbe1a5bada36e375972e0189e584a7c1",
     "lib/data-management/backup.ts": "2c3c19d90ca8ef63fcc170e5dbb4640e3a9a2d81",
-    "lib/data-management/idb.ts": "2823a538dcf19bff4d99dd50448db7e674dd9028",
+    "lib/data-management/idb.ts": "1c1cb3b421f5ccc3ec892292262e0a102e11f925",
     "lib/data-management/modules.ts": "58de05bd26114b03753213a6281e9e1367a4b6ec",
     "lib/data-management/serializers.ts": "b8e65e8091e5b5a9b181beca995c13a963bfd6c2",
     "lib/download-utils.ts": "9b590ef0a7d7bcd393d2666b3e837f71824f53a0",
     "lib/idb-open.ts": "5e6c24a14383b981b6b698edf65d0f1611d41a16",
-    "lib/kv-db.ts": "dcaef859880a157181f8bbdf8d8a44d05b094081",
+    "lib/kv-db.ts": "75f032fbdcdbd19c0a4b6737d4aed5242001d624",
     "lib/memory-storage.ts": "32a9a4fbd3ae24d0c3660e207b7586b355ea31e2",
     "lib/memory-types.ts": "451991c265ac2c619cbe2877501476ef17be8d21",
     "lib/sha256-stream.ts": "fed50d58671a6c3ce86902c8ffa0b74c3ca72b20",
@@ -59,6 +60,59 @@ EMPTY = dict(chat=None, memory=[], memoryIndex=None, cards=None, story=None,
 def check(ok, stage):
     if not ok:
         raise RuntimeError(stage)
+
+
+def with_legacy_indexes(data):
+    """Same records, but metadata from a different application schema."""
+    target = BytesIO()
+    changed = set()
+    with ZipFile(BytesIO(bytes(data))) as source, ZipFile(target, "w") as out:
+        for info in source.infolist():
+            raw = source.read(info)
+            if info.filename.startswith("modules/") and info.filename.endswith(".json"):
+                payload = json.loads(raw)
+                for db in payload["sources"]:
+                    if db.get("dbName") not in ("AiPhoneChatDB", "ai_phone_memory_db_v1"):
+                        continue
+                    for store in db["stores"]:
+                        if store["name"] not in ("messages", "memories"):
+                            continue
+                        # Include both valid-but-unrelated and malformed specifications.
+                        store["indexes"] = [{"name": "legacy_extra", "keyPath": "id",
+                                             "unique": False, "multiEntry": False},
+                                            {"name": "legacy_invalid", "keyPath": "a..b"}]
+                        changed.add(store["name"])
+                raw = json.dumps(payload).encode("utf-8")
+            out.writestr(info, raw)
+    check(changed == {"messages", "memories"}, "incomplete legacy index fixture")
+    return list(target.getvalue())
+
+
+def storage_schema(page):
+    return page.evaluate("""async () => {
+      const result = {};
+      for (const name of ["AiPhoneChatDB", "ai_phone_memory_db_v1"]) {
+        const db = await new Promise((resolve, reject) => {
+          const req = indexedDB.open(name);
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error);
+          req.onupgradeneeded = () => req.transaction.abort();
+        });
+        try {
+          const stores = {};
+          for (const key of db.objectStoreNames) {
+            const store = db.transaction(key).objectStore(key);
+            const indexes = Array.from(store.indexNames, label => {
+              const idx = store.index(label);
+              return [idx.name, idx.keyPath, idx.unique, idx.multiEntry];
+            });
+            stores[key] = [store.keyPath, store.autoIncrement, indexes];
+          }
+          result[name] = {version: db.version, stores};
+        } finally { db.close(); }
+      }
+      return result;
+    }""")
 
 
 def build_fixture(app, deps, web):
@@ -245,6 +299,14 @@ def chromium_test(args, workspace, web):
             check(not again["errors"] and again["added"] == again["overwritten"] == 0
                   and newpage.evaluate("floatDrill.repairState()") == full, "repair duplicated history")
             report.append("repair_survives_restart_and_replay")
+            legacy = with_legacy_indexes(source_zip)
+            schema = storage_schema(newpage)
+            repaired = newpage.evaluate("(bytes) => floatDrill.repair(bytes)", legacy)
+            check(not repaired["errors"] and repaired["added"] == repaired["overwritten"] == 0
+                  and storage_schema(newpage) == schema
+                  and newpage.evaluate("floatDrill.repairState()") == full,
+                  "repair changed existing database version, indexes or records")
+            report.append("repair_ignores_legacy_indexes_without_schema_or_data_change")
             # Old merge intentionally prefers same-ID backup card; only the new repair protects it.
             merge = newpage.evaluate('(bytes) => floatDrill.repair(bytes, {overwrite:false}, ["characters"])',
                                      source_zip)
@@ -257,6 +319,101 @@ def chromium_test(args, workspace, web):
                   == dict(full, cards=[merged["cards"][0],merged["cards"][-1]]),
                   "legacy overwrite preference changed")
             report.append("legacy_merge_and_overwrite_remain_explicit")
+        # A different profile starts completely empty. Inspect native schema before
+        # normal app initializers run (Dexie and memory may then upgrade normally).
+        profile = workspace / "cold-repair"
+        with launch() as context:
+            cold = visit(context, new)
+            scoped = '(zip) => floatDrill.repair(zip, {missingOnly:true}, ["chat", "memory"])'
+            result = cold.evaluate(scoped, legacy)
+            check(not result["errors"] and result["added"] == 4 and result["overwritten"] == 0,
+                  "clean repair did not restore both chat and both memory records")
+            schema = storage_schema(cold)
+            check(schema["AiPhoneChatDB"]["stores"] == {
+                "messages": ["id", False, [["createdAt", "createdAt", False, False],
+                                           ["sessionId", "sessionId", False, False]]],
+                "sessions": ["id", False, [["contactId", "contactId", False, False]]],
+                "contacts": ["id", False, [["characterId", "characterId", False, False]]],
+            } and schema["ai_phone_memory_db_v1"]["stores"] == {
+                "memories": ["id", False, [
+                    ["by_character", "characterId", False, False],
+                    ["by_character_created", ["characterId", "createdAt"], False, False],
+                    ["by_character_type", ["characterId", "type"], False, False],
+                ]],
+            }, "fresh repair used backup indexes instead of the trusted application schema")
+            indexed = cold.evaluate("""async () => {
+              const {chatDb} = await import("/lib/chat-db.mjs");
+              try {
+                return await chatDb.messages.where("sessionId").equals("fixture-session").count();
+              } finally { chatDb.close(); }
+            }""")
+            state = cold.evaluate("floatDrill.inspect()")
+            check(indexed == 2 and state["chat"] == source["chat"]
+                  and len(state["memory"]) == 2 and state["memoryIndex"] == "fixture-memory",
+                  "normal app readers cannot open the freshly restored data")
+            report.append("cold_repair_uses_only_trusted_indexes_and_opens_in_app_readers")
+
+            # Existing but incomplete stores must not trigger the old implicit
+            # memory index repair or a chat version bump to create a missing store.
+            incomplete = visit(context, old)
+            incomplete.evaluate("""async () => {
+              for (const [name, store] of [["AiPhoneChatDB", "sessions"],
+                                           ["ai_phone_memory_db_v1", "memories"]]) {
+                await new Promise((resolve, reject) => {
+                  const req = indexedDB.open(name, 12);
+                  req.onupgradeneeded = () => req.result.createObjectStore(store, {keyPath: "id"});
+                  req.onsuccess = () => { req.result.close(); resolve(); };
+                  req.onerror = () => reject(req.error);
+                });
+              }
+            }""")
+            before = storage_schema(incomplete)
+            partial = incomplete.evaluate(scoped, legacy)
+            check(len(partial["errors"]) == 1 and "AiPhoneChatDB.messages" in partial["errors"][0]
+                  and partial["added"] == 2 and partial["overwritten"] == 0
+                  and storage_schema(incomplete) == before,
+                  "repair upgraded incomplete schemas or failed to report a skipped store")
+            report.append("incomplete_local_schemas_not_upgraded_partial_result_reported")
+        # A forward-compatible local KV row can carry metadata indexed by a newer
+        # app. Appending a character may replace the value, not the rest of the row.
+        profile = workspace / "future-kv"
+        with launch() as context:
+            future = visit(context, new)
+            future.evaluate("""() => new Promise((resolve, reject) => {
+              const req = indexedDB.open("AiPhoneKvDB", 12);
+              req.onupgradeneeded = () => {
+                const store = req.result.createObjectStore("entries", {keyPath: "key"});
+                store.createIndex("source", "source");
+                store.add({key: "ai_phone_characters_v1", source: "trusted-local", extension: {v: 1},
+                           value: JSON.stringify([{id: "fixture-character", name: "local-edit"}])});
+              };
+              req.onsuccess = () => { req.result.close(); resolve(); };
+              req.onerror = () => reject(req.error);
+            })""")
+            local = [{"id": "fixture-character", "name": "local-edit"}]
+            check(future.evaluate("floatDrill.inspect()")["cards"] == local, "KV fixture not hydrated")
+            cards = future.evaluate('(zip) => floatDrill.repair(zip, {missingOnly:true}, ["characters"])',
+                                    source_zip)
+            expected = local + [{"id": "source-new", "name": "source-extra"}]
+            check(not cards["errors"] and cards["added"] == 1 and cards["overwritten"] == 0
+                  and future.evaluate("floatDrill.inspect()")["cards"] == expected,
+                  "future KV character repair failed")
+            row = future.evaluate("""async () => {
+              const read = req => new Promise((resolve, reject) => {
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+              });
+              const db = await read(indexedDB.open("AiPhoneKvDB"));
+              try {
+                const store = db.transaction("entries").objectStore("entries");
+                return [db.version, await read(store.index("source").get("trusted-local")) ?? null];
+              } finally { db.close(); }
+            }""")
+            check(row[0] == 12 and row[1] and row[1]["key"] == "ai_phone_characters_v1"
+                  and row[1]["source"] == "trusted-local" and row[1]["extension"] == {"v": 1}
+                  and json.loads(row[1]["value"]) == expected,
+                  "character repair dropped local KV metadata or its index entry")
+            report.append("character_append_preserves_local_kv_metadata_and_index_entry")
         check(not denied and not ui_errors and set(observed) == {o.split("//", 1)[1] for o in origins},
               "unexpected browser request or script error")
         report.append("only_two_loopback_origins_no_script_errors")

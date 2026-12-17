@@ -226,7 +226,7 @@ export async function kvCommitImport(key: string, expected: string | null, value
         if (!matches() || (stored ? stored.value !== expected : expected !== null)) {
             throw new Error("本机内容已变化，请关闭其他页面并重启后重试");
         }
-        if (stored) await kvDb.entries.put({ key, value });
+        if (stored) await kvDb.entries.put({ ...stored, value });
         else await kvDb.entries.add({ key, value });
     });
     if (matches()) _cache.set(key, value);
