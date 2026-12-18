@@ -217,6 +217,21 @@ export async function kvSetAsync(key: string, value: string): Promise<void> {
     }
 }
 
+/** Guard a reviewed local import against an unhydrated/stale cache or another tab.
+ * Do not publish the new value to memory or a fallback mirror before durable commit. */
+export async function kvCommitImport(key: string, expected: string | null, value: string): Promise<void> {
+    const matches = () => _hydrated && kvGet(key) === expected && localStorage.getItem(key) === null;
+    await kvDb.transaction("rw", kvDb.entries, async () => {
+        const stored = await kvDb.entries.get(key);
+        if (!matches() || (stored ? stored.value !== expected : expected !== null)) {
+            throw new Error("本机内容已变化，请关闭其他页面并重启后重试");
+        }
+        if (stored) await kvDb.entries.put({ ...stored, value });
+        else await kvDb.entries.add({ key, value });
+    });
+    if (matches()) _cache.set(key, value);
+}
+
 // ── Delete ──
 export function kvRemove(key: string): void {
     _cache.delete(key);

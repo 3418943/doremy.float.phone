@@ -79,9 +79,12 @@ type PendingCloudRestore = {
 
 type DynamicImageRange = "all" | "7d" | "3d";
 
+type LocalImportMode = "missing" | "merge" | "overwrite";
+const REPAIR_MODULES: DataModuleId[] = ["chat", "characters", "memory"];
+
 type ConfirmRequest =
   | { type: "export"; moduleIds: DataModuleId[]; labels: string; dynamicImageDays?: 3 | 7 }
-  | { type: "import"; moduleIds: DataModuleId[]; labels: string; overwrite: boolean }
+  | { type: "import"; moduleIds: DataModuleId[]; labels: string; mode: LocalImportMode }
   | { type: "clear"; moduleIds: DataModuleId[]; labels: string }
   | { type: "media-maintenance" }
   | { type: "orphan-theme" };
@@ -289,6 +292,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
   const [pendingImport, setPendingImport] = useState<PendingImport | null>(null);
   const [pendingExport, setPendingExport] = useState<PendingExport | null>(null);
   const [exportSaving, setExportSaving] = useState(false);
+  const [exportProblem, setExportProblem] = useState("");
   const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest | null>(null);
   const [restartNotice, setRestartNotice] = useState<RestartNotice | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -475,23 +479,29 @@ export function DataManagement({ onNotice }: DataManagementProps) {
     // 否则用户会带着一个"看起来成功、实际缺整库"的备份走（用户实报踩坑）
     const warnNote = warnings.length > 0 ? `⚠️ ${warnings.join("；")}` : "";
     if (isIOSBrowser() || isAndroidBrowser()) {
+      setExportProblem("");
       setPendingExport({ blob, manifest });
       return `备份文件已生成：${manifest.modules.length} 个模块，${formatBytes(manifest.totalBytes)}${note}。请点“保存备份文件”。${warnNote}`;
     }
-    await downloadBackupBlob(blob, manifest, { disableNativeShare: true });
-    return `已导出 ${manifest.modules.length} 个模块，${formatBytes(manifest.totalBytes)}${note}。${warnNote}`;
+    await downloadBackupBlob(blob, manifest, { disableNativeShare: true, requireHandoff: true });
+    return `已请求下载，请核对本地文件：${manifest.modules.length} 个模块，${formatBytes(manifest.totalBytes)}${note}。${warnNote}`;
   });
 
   const savePendingExport = async () => {
     if (!pendingExport || exportSaving) return;
     setExportSaving(true);
+    setExportProblem("");
     try {
       const useNativeShare = isIOSBrowser();
-      await downloadBackupBlob(pendingExport.blob, pendingExport.manifest, useNativeShare ? { nativeShareOnly: true } : { disableNativeShare: true });
+      await downloadBackupBlob(pendingExport.blob, pendingExport.manifest, {
+        requireHandoff: true, nativeShareOnly: useNativeShare, disableNativeShare: !useNativeShare,
+      });
       setPendingExport(null);
-      onNotice?.(useNativeShare ? "已打开系统分享，请选择“存储到文件”。" : "已开始下载备份文件。");
+      onNotice?.(useNativeShare ? "已交给系统分享，请在目标位置核对备份文件。" : "已请求保存，请在下载目录核对备份文件。");
     } catch (error) {
-      onNotice?.(error instanceof Error ? error.message : "无法打开系统分享，请稍后再试。");
+      const cancelled = error instanceof DOMException && error.name === "AbortError";
+      setExportProblem(cancelled ? "已取消保存，备份仍在本页，可重新选择保存位置。"
+        : `${error instanceof Error ? error.message : "保存未确认。"} 备份仍在本页，请核对后重试。`);
     } finally {
       setExportSaving(false);
     }
@@ -508,7 +518,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
     if (fileInputRef.current) fileInputRef.current.value = "";
   };
 
-  const handleImport = (overwrite = false) => {
+  const handleImport = (mode: LocalImportMode) => {
     if (!pendingImport) {
       onNotice?.("请先选择备份文件。");
       return;
@@ -517,13 +527,17 @@ export function DataManagement({ onNotice }: DataManagementProps) {
       onNotice?.("请选择要导入的模块。");
       return;
     }
-    const labels = selectedImportModules.map(moduleLabel).join("、");
-    setConfirmRequest({ type: "import", moduleIds: selectedImportModules, labels, overwrite });
+    const moduleIds = mode === "missing" ? selectedImportModules.filter((id) => REPAIR_MODULES.includes(id)) : selectedImportModules;
+    if (!moduleIds.length) return;
+    const labels = moduleIds.map(moduleLabel).join("、");
+    setConfirmRequest({ type: "import", moduleIds, labels, mode });
   };
 
-  const executeImport = (moduleIds: DataModuleId[], overwrite = false) => runAction("导入中", async () => {
+  const executeImport = (moduleIds: DataModuleId[], mode: LocalImportMode) => runAction("导入中", async () => {
     if (!pendingImport) return "请先选择备份文件。";
-    const result: ImportResult = await importBackupBlob(pendingImport.file, moduleIds, { overwrite });
+    const result: ImportResult = await importBackupBlob(pendingImport.file, moduleIds, {
+      overwrite: mode === "overwrite", missingOnly: mode === "missing",
+    });
     const importedCount = result.added + result.overwritten;
     if (importedCount === 0 && result.errors.length > 0) {
       throw new Error(`导入失败：${result.errors[0]}`);
@@ -533,7 +547,12 @@ export function DataManagement({ onNotice }: DataManagementProps) {
     const errorNote = result.errors.length > 0
       ? `，错误 ${result.errors.length} 个${result.errors[0] ? `\n首个错误：${result.errors[0]}` : ""}`
       : "";
-    setRestartNotice({ title: "导入完成，请彻底重启应用", summary: `${summary}${errorNote}。` });
+    setRestartNotice({
+      title: result.errors.length ? "部分导入，仍有资料未恢复" : "导入完成，请彻底重启应用",
+      summary: result.errors.length
+        ? `已写入部分资料。请保留原备份，退出重开并核对，先不要清理旧端。\n新增 ${result.added}，跳过 ${result.skipped}，覆盖 ${result.overwritten}${errorNote}。`
+        : `${summary}。`,
+    });
   });
 
   const handlePersist = () => runAction("申请保护", async () => {
@@ -611,7 +630,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
       return;
     }
     if (request.type === "import") {
-      void executeImport(request.moduleIds, request.overwrite);
+      void executeImport(request.moduleIds, request.mode);
       return;
     }
     if (request.type === "media-maintenance") {
@@ -1060,6 +1079,10 @@ export function DataManagement({ onNotice }: DataManagementProps) {
                   ? "iOS 需要从系统分享面板保存备份文件。请点击下方按钮，然后选择“存储到文件”。"
                   : "备份文件已准备好。请点击下方按钮下载文件。"}
               </p>
+              {pendingExport.manifest.modules.some((m) => m.id === "settings") && (
+                <p className="menu-desc">备份可能含云服务连接信息，请仅保存在自己的私密位置。</p>
+              )}
+              {exportProblem && <p className="menu-desc" role="alert">{exportProblem}</p>}
             </div>
             <div className="modal-footer" data-ui="modal-footer" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
               <button type="button" className="ui-btn ui-btn-primary" style={{ width: "100%", whiteSpace: "nowrap" }} onClick={() => void savePendingExport()} disabled={exportSaving}>
@@ -1102,10 +1125,15 @@ export function DataManagement({ onNotice }: DataManagementProps) {
               </div>
             </div>
             <div className="modal-footer" data-ui="modal-footer" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              <button type="button" className="ui-btn ui-btn-primary" style={{ width: "100%", whiteSpace: "nowrap" }} onClick={() => handleImport(false)} disabled={Boolean(busy)}>
+              {selectedImportModules.some((id) => REPAIR_MODULES.includes(id)) && (
+                <button type="button" className="ui-btn ui-btn-primary" style={{ width: "100%", whiteSpace: "nowrap" }} onClick={() => handleImport("missing")} disabled={Boolean(busy)}>
+                  只补缺失（聊天、角色、记忆）
+                </button>
+              )}
+              <button type="button" className="ui-btn ui-btn-outline" style={{ width: "100%", whiteSpace: "nowrap" }} onClick={() => handleImport("merge")} disabled={Boolean(busy)}>
                 {busy === "导入中" ? <Loader2 size={16} className="animate-spin" /> : null} 合并导入
               </button>
-              <button type="button" className="ui-btn ui-btn-outline" style={{ width: "100%", whiteSpace: "nowrap" }} onClick={() => handleImport(true)} disabled={Boolean(busy)}>
+              <button type="button" className="ui-btn ui-btn-outline" style={{ width: "100%", whiteSpace: "nowrap" }} onClick={() => handleImport("overwrite")} disabled={Boolean(busy)}>
                 {busy === "导入中" ? <Loader2 size={16} className="animate-spin" /> : null} 覆盖导入
               </button>
               <button type="button" className="ui-btn ui-btn-outline" style={{ width: "100%", whiteSpace: "nowrap" }} onClick={() => setPendingImport(null)} disabled={Boolean(busy)}>取消</button>
@@ -1160,7 +1188,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
             confirmRequest.type === "export"
               ? "确认导出备份？"
               : confirmRequest.type === "import"
-                ? confirmRequest.overwrite ? "确认覆盖导入？" : "确认合并导入？"
+                ? confirmRequest.mode === "missing" ? "确认只补缺失？" : confirmRequest.mode === "overwrite" ? "确认覆盖导入？" : "确认合并导入？"
                 : confirmRequest.type === "media-maintenance"
                   ? "确认立即清理媒体？"
                   : confirmRequest.type === "orphan-theme"
@@ -1171,7 +1199,9 @@ export function DataManagement({ onNotice }: DataManagementProps) {
             confirmRequest.type === "export"
               ? `将导出以下模块：${confirmRequest.labels}。${cloudConfig.excludeMedia ? "本次不包含图片/多媒体。" : confirmRequest.dynamicImageDays ? `聊天与朋友圈动态图片仅包含最近${confirmRequest.dynamicImageDays}天，头像与主题资源完整保留。` : "本次包含全部图片/多媒体。"}是否继续？`
               : confirmRequest.type === "import"
-                ? confirmRequest.overwrite
+                ? confirmRequest.mode === "missing"
+                  ? `仅补充所选范围（${confirmRequest.labels}）中缺少的消息、会话、联系人、角色卡和记忆条目。已有 ID 以本机为准。不导入设置、云连接、定时任务或独立媒体库；本机缺少独立附件的聊天消息会跳过。这不是完整恢复。请先备份本机并关闭其他页面。`
+                  : confirmRequest.mode === "overwrite"
                   ? `覆盖导入会用备份中的数据覆盖已选模块：${confirmRequest.labels}。建议先导出当前数据。是否继续？`
                   : `将合并导入以下模块：${confirmRequest.labels}。列表型数据会按 ID 去重合并，同 ID 项以备份为准。是否继续？`
                 : confirmRequest.type === "media-maintenance"
@@ -1181,12 +1211,12 @@ export function DataManagement({ onNotice }: DataManagementProps) {
                     : `清理 ${confirmRequest.labels} 会删除对应数据。建议先备份。是否继续？`
           }
           icon={confirmRequest.type === "export" ? Download : confirmRequest.type === "import" ? Upload : confirmRequest.type === "media-maintenance" ? Archive : AlertTriangle}
-          variant={confirmRequest.type === "clear" || confirmRequest.type === "media-maintenance" || confirmRequest.type === "orphan-theme" || (confirmRequest.type === "import" && confirmRequest.overwrite) ? "danger" : "action"}
+          variant={confirmRequest.type === "clear" || confirmRequest.type === "media-maintenance" || confirmRequest.type === "orphan-theme" || (confirmRequest.type === "import" && confirmRequest.mode === "overwrite") ? "danger" : "action"}
           confirmLabel={
             confirmRequest.type === "export"
               ? "确认导出"
               : confirmRequest.type === "import"
-                ? confirmRequest.overwrite ? "确认覆盖" : "确认导入"
+                ? confirmRequest.mode === "missing" ? "确认补缺" : confirmRequest.mode === "overwrite" ? "确认覆盖" : "确认导入"
                 : confirmRequest.type === "media-maintenance"
                   ? "立即执行"
                   : "确认清理"

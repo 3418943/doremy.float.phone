@@ -20,7 +20,7 @@ import {
   type MediaCollector,
   type MediaResolver,
 } from "./serializers";
-import { kvEntries, kvGet, kvRemove, kvSetAsync } from "../kv-db";
+import { kvCommitImport, kvEntries, kvGet, kvRemove, kvSetAsync } from "../kv-db";
 
 type SourceStats = {
   records: number;
@@ -151,7 +151,7 @@ export function deleteDatabase(dbName: string): Promise<void> {
 async function openDb(
   dbName: string,
   version?: number,
-  upgrade?: (db: IDBDatabase, tx: IDBTransaction | null) => void,
+  upgrade?: (db: IDBDatabase, tx: IDBTransaction | null, oldVersion: number) => void,
   opts: { blockedGraceMs?: number; deadlineMs?: number } = {},
 ): Promise<IDBDatabase | null> {
   if (!hasIndexedDb()) return null;
@@ -176,7 +176,7 @@ async function openDb(
     if (opts.deadlineMs && opts.deadlineMs > 0) {
       deadlineTimer = setTimeout(() => settle(null), opts.deadlineMs);
     }
-    request.onupgradeneeded = () => upgrade?.(request.result, request.transaction);
+    request.onupgradeneeded = (event) => upgrade?.(request.result, request.transaction, event.oldVersion);
     request.onsuccess = () => settle(request.result);
     request.onerror = () => settle(null);
     // blocked ≠ 失败：持有旧连接的页面随时可能松手（Dexie 等库收到 versionchange
@@ -583,12 +583,102 @@ async function ensureStores(dbName: string, specs: StoreSpec[]): Promise<IDBData
   return db;
 }
 
+// ZIP repair imports data, never schema. Match chat-db.ts and memory-storage.ts.
+// Existing stores and indexes stay untouched, even if they are incomplete.
+const REPAIR_CHAT_STORES = new Map([
+  ["messages", ["sessionId", "createdAt"]],
+  ["sessions", ["contactId"]],
+  ["contacts", ["characterId"]],
+]);
+
+async function openRepairDb(source: IndexedDbSourceBackup): Promise<IDBDatabase | null> {
+  const chat = source.dbName === "AiPhoneChatDB";
+  if ((!chat && source.dbName !== MEMORY_DB_NAME) || source.stores.some((store) =>
+    (chat ? !REPAIR_CHAT_STORES.has(store.name) : store.name !== MEMORY_STORE_NAME)
+    || store.keyPath !== "id" || store.autoIncrement !== false
+  )) return null;
+
+  const open = async (expected: 0 | 1) => {
+    let waiting = true;
+    let initialized = false;
+    const db = await openDb(source.dbName, expected === 0 ? undefined : 2, (target, tx, oldVersion) => {
+      // A blocked request may fire after we have reported failure. Never let it
+      // mutate a database later. Recheck emptiness inside the exclusive upgrade.
+      if (!waiting || oldVersion !== expected || target.objectStoreNames.length !== 0) {
+        tx?.abort();
+        return;
+      }
+      if (chat) {
+        for (const [name, indexes] of REPAIR_CHAT_STORES) {
+          const store = target.createObjectStore(name, { keyPath: "id" });
+          for (const key of indexes) store.createIndex(key, key);
+        }
+      } else {
+        const store = target.createObjectStore(MEMORY_STORE_NAME, { keyPath: "id" });
+        ensureKnownStoreIndexes(MEMORY_DB_NAME, store);
+      }
+      initialized = true;
+    }, { deadlineMs: 3_000 });
+    waiting = false;
+    if (expected === 1 && !initialized) {
+      db?.close(); // Another opener reached v2 before us. Do not write into it.
+      return null;
+    }
+    return db;
+  };
+
+  const db = await open(0);
+  // Settings export and storage statistics open unused DBs without a version,
+  // leaving v1 with zero stores. Only this inert placeholder needs one bump.
+  if (!db || db.version !== 1 || db.objectStoreNames.length !== 0) return db;
+  db.close();
+  return open(1);
+}
+
+// These fields are Float's persisted chat references into a separate cache
+// database, not the content-hash binary references handled by the ZIP reader.
+// Do not interpret normal messages or arbitrary URLs as attachment references.
+function chatRepairAttachmentIds(message: Record<string, unknown>): string[] {
+  const media = isRecord(message.mediaData) ? message.mediaData : {};
+  const refs = [message.mediaUrl, media.imageGenerationMediaRef, media.callAudioRef,
+    ...(Array.isArray(media.imageRefs) ? media.imageRefs : [])];
+  const prefix = "media-store://";
+  return [...new Set(refs.flatMap((ref) =>
+    typeof ref === "string" && ref.startsWith(prefix) ? [ref.slice(prefix.length)] : []))];
+}
+
+// Only the explicit local recovery mode uses this. Existing "merge" intentionally
+// prefers backup list items with the same ID; cloud restore keeps that contract.
+async function appendMissingCharacters(raw: unknown): Promise<number> {
+  const key = "ai_phone_characters_v1";
+  const current = kvGet(key);
+  const parse = (items: unknown): Array<{ id: string; name: string }> => {
+    if (!Array.isArray(items) || !items.every((item) =>
+      isRecord(item) && typeof item.id === "string" && item.id.trim() && typeof item.name === "string"
+    ) || new Set(items.map((item) => item.id)).size !== items.length) {
+      throw new Error("角色列表不完整或 ID 重复，未修改本机角色");
+    }
+    return items;
+  };
+  const existing = parse(JSON.parse(current ?? "[]"));
+  const ids = new Set(existing.map((card) => card.id));
+  const missing = parse(raw).filter((card) => !ids.has(card.id));
+  if (!missing.length) return 0;
+
+  // Append after the existing JSON elements without reserializing local cards.
+  const prefix = existing.length && current !== null ? current.trimEnd().slice(0, -1) + "," : "[";
+  await kvCommitImport(key, current, prefix + JSON.stringify(missing).slice(1));
+  return missing.length;
+}
+
 export async function importSource(
   payload: SourceBackup,
-  overwrite = false,
+  policy: boolean | "missing-only" = false,
   resolver?: MediaResolver,
   onProgress?: (done: number, total: number) => void,
 ): Promise<{ added: number; skipped: number; overwritten: number; errors: string[] }> {
+  const missingOnly = policy === "missing-only";
+  const overwrite = policy === true;
   const result = { added: 0, skipped: 0, overwritten: 0, errors: [] as string[] };
   const totalRecords = payload.type === "indexeddb"
     ? payload.stores.reduce((sum, store) => sum + store.records.length, 0)
@@ -626,6 +716,13 @@ export async function importSource(
       // 逐条兜底：以前整个循环包在一个 try 里，第一条出错后剩余记录全部
       // 静默丢弃——正是「恢复内容不全」的来源之一。
       try {
+        if (missingOnly) {
+          if (record.key !== "ai_phone_characters_v1") throw new Error("只补缺失仅接受角色卡列表");
+          const incoming = await deserializeValue(JSON.parse(record.value), resolver);
+          if (await appendMissingCharacters(incoming)) result.added += 1;
+          else result.skipped += 1;
+          continue;
+        }
         const incoming = await deserializeStorageString(record.value, resolver);
         const existing = kvGet(record.key);
         const exists = existing !== null;
@@ -656,8 +753,9 @@ export async function importSource(
     return result;
   }
 
-  // Create every store the payload needs in ONE version bump, then write each.
-  const db = await ensureStores(
+  // Only legacy merge/overwrite are allowed to recreate the backup's stores.
+  if (missingOnly && !totalRecords) return result;
+  const db = missingOnly ? await openRepairDb(payload) : await ensureStores(
     payload.dbName,
     payload.stores.map((s) => ({ name: s.name, keyPath: s.keyPath, autoIncrement: s.autoIncrement, indexes: s.indexes })),
   );
@@ -665,12 +763,16 @@ export async function importSource(
     result.errors.push(`无法打开 ${payload.dbName}`);
     return result;
   }
+  let repairMediaDb: Promise<IDBDatabase | null> | undefined;
   try {
     for (const storePayload of payload.stores) {
+      if (missingOnly && !storePayload.records.length) continue;
       if (!db.objectStoreNames.contains(storePayload.name)) {
         // 升级被其它连接挡住又等不到 → 该 store 建不出来。一次性上报清楚，
         // 而不是对每条记录抛一个 NotFoundError。
-        result.errors.push(`${payload.dbName}.${storePayload.name}: 数据库被其它页面占用，无法创建该对象仓库，已跳过 ${storePayload.records.length} 条（请关闭其它标签页后重试）`);
+        result.errors.push(missingOnly
+          ? `${payload.dbName}.${storePayload.name}: 本机缺少数据表，补缺不改表结构，已跳过 ${storePayload.records.length} 条。请先使用应用初始化该模块。`
+          : `${payload.dbName}.${storePayload.name}: 数据库被其它页面占用，无法创建该对象仓库，已跳过 ${storePayload.records.length} 条（请关闭其它标签页后重试）`);
         doneRecords += storePayload.records.length;
         onProgress?.(doneRecords, totalRecords);
         continue;
@@ -680,11 +782,55 @@ export async function importSource(
         try {
           const record = storePayload.records[recordIndex];
           const key = await deserializeValue(record.key);
+          if (missingOnly) {
+            if (typeof key !== "string" || !key.trim()) throw new Error("记录 ID 缺失，未写入");
+            const local = db.transaction(storePayload.name, "readonly").objectStore(storePayload.name);
+            if (local.keyPath !== "id" || local.autoIncrement) throw new Error("本机数据结构不兼容，未写入");
+            // A prior local row wins, regardless of whether its old ZIP copy's
+            // attachment is readable. Re-check in the write transaction below.
+            if (await runRequest(local.getKey(key)) !== undefined) {
+              result.skipped += 1;
+              continue;
+            }
+          }
           const value = await deserializeValue(record.value, resolver);
           const hasKey = key !== undefined && key !== null;
+          if (missingOnly) {
+            if (!isRecord(value) || value.id !== key) throw new Error("记录 ID 不一致，未写入");
+            if (payload.dbName === "AiPhoneChatDB" && storePayload.name === "messages") {
+              const mediaIds = chatRepairAttachmentIds(value);
+              if (mediaIds.length) {
+                repairMediaDb ??= openDb("AiPhoneMediaCacheDB", undefined, (_db, tx) => {
+                  // An absent store is not ours to initialize in missing-only mode.
+                  tx?.abort();
+                }, { deadlineMs: 3_000 }).catch(() => null);
+                const mediaDb = await repairMediaDb;
+                if (mediaDb) mediaDb.onversionchange = () => mediaDb.close();
+                const missing = "本机缺少聊天附件，已跳过该消息；请保留原备份，先在独立副本完整恢复并核对附件";
+                if (!mediaDb?.objectStoreNames.contains("entries")) throw new Error(missing);
+                const entries = mediaDb.transaction("entries", "readonly").objectStore("entries");
+                if (entries.keyPath !== "id" || entries.autoIncrement) throw new Error(missing);
+                const attachments = await Promise.all(mediaIds.map((id) => runRequest(entries.get(id))));
+                if (attachments.some((entry, index) => !isRecord(entry) || entry.id !== mediaIds[index]
+                    || !(entry.blob instanceof Blob) || entry.blob.size === 0)) throw new Error(missing);
+              }
+            }
+          }
           const transaction = db.transaction(storePayload.name, "readwrite");
           done = transactionDone(transaction);
           const store = transaction.objectStore(storePayload.name);
+          if (missingOnly) {
+            if (store.keyPath !== "id" || store.autoIncrement) throw new Error("本机数据结构不兼容，未写入");
+            if (await runRequest(store.getKey(key as IDBValidKey)) !== undefined) {
+              await done;
+              result.skipped += 1;
+            } else {
+              await runRequest(store.add(value));
+              await done;
+              result.added += 1;
+            }
+            continue;
+          }
           const existing = hasKey ? await runRequest(store.get(key as IDBValidKey)) : undefined;
           if (existing !== undefined && !overwrite) {
             await done;
@@ -709,6 +855,7 @@ export async function importSource(
     }
   } finally {
     db.close();
+    if (repairMediaDb) (await repairMediaDb)?.close();
   }
 
   return result;

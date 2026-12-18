@@ -161,6 +161,8 @@ export type BackupEnvelope = {
 
 export type ImportOptions = {
   overwrite?: boolean;
+  /** Local ZIP only: fill missing chat, memory and character IDs. Never import settings. */
+  missingOnly?: boolean;
 };
 
 export type ImportResult = {

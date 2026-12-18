@@ -510,7 +510,35 @@ export async function downloadBackupBlob(blob: Blob, manifest: BackupManifest, o
   await downloadFile(zipBlob, `ai-phone-backup-${date}.zip`, options);
 }
 
+// Limit a repair to the three owner-selected data sets. Never restore global
+// settings, cloud backup credentials, jobs, migration flags or catch-all cache.
+function repairSource(moduleId: DataModuleId, source: SourceBackup, result: ImportResult): SourceBackup | null {
+  if (source.type !== "indexeddb") {
+    const cards = moduleId === "characters" && source.type === "kv"
+      ? source.records.filter((row) => row.key === "ai_phone_characters_v1") : [];
+    result.skipped += source.records.length - cards.length;
+    return cards.length ? { type: "kv", records: cards } : null;
+  }
+  const keep = moduleId === "chat" && source.dbName === "AiPhoneChatDB"
+    ? ["messages", "sessions", "contacts"]
+    : moduleId === "memory" && source.dbName === "ai_phone_memory_db_v1" ? ["memories"] : [];
+  if (keep.length && source.error) {
+    result.errors.push("备份内有未成功读取的数据库，已跳过该库");
+    return null;
+  }
+  const stores = source.stores.filter((store) => {
+    if (keep.includes(store.name)) {
+      if (store.keyPath === "id" && !store.autoIncrement) return true;
+      result.errors.push("记录结构不兼容，已跳过该表");
+    }
+    result.skipped += store.records.length;
+    return false;
+  });
+  return stores.length ? { ...source, stores } : null;
+}
+
 export async function importBackupBlob(blob: Blob, moduleIds?: DataModuleId[], options: ImportOptions = {}): Promise<ImportResult> {
+  if (options.missingOnly && options.overwrite) throw new Error("补缺和覆盖不能同时使用");
   const zip = await JSZip.loadAsync(blob);
   const manifestFile = zip.file("manifest.json");
   if (!manifestFile) throw new Error("备份文件缺少 manifest.json");
@@ -533,6 +561,12 @@ export async function importBackupBlob(blob: Blob, moduleIds?: DataModuleId[], o
     return media;
   };
 
+  const strictResolver: MediaResolver = async (ref) => {
+    const media = await resolver(ref);
+    if (!media) throw new Error("媒体缺失或损坏，未写入这条记录");
+    return media;
+  };
+
   // Process modules one at a time — never hold every module's parsed JSON at once
   // (the all-at-once parse of base64-laden modules is what OOM-crashed mobile WebKit).
   const fileNames = Object.keys(zip.files).filter((name) => name.startsWith("modules/") && name.endsWith(".json"));
@@ -550,7 +584,10 @@ export async function importBackupBlob(blob: Blob, moduleIds?: DataModuleId[], o
     }
     if (selected && !selected.has(modulePayload.moduleId)) continue;
     for (const sourcePayload of modulePayload.sources) {
-      const result = await importSource(sourcePayload, Boolean(options.overwrite), resolver);
+      const source = options.missingOnly ? repairSource(modulePayload.moduleId, sourcePayload, total) : sourcePayload;
+      if (!source) continue;
+      const result = await importSource(source, options.missingOnly ? "missing-only" : Boolean(options.overwrite),
+        options.missingOnly ? strictResolver : resolver);
       total.added += result.added;
       total.skipped += result.skipped;
       total.overwritten += result.overwritten;

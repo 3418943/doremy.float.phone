@@ -6,6 +6,8 @@ function emitDownloadNotice(kind: "success" | "error" | "info", message: string)
 export type DownloadFileOptions = {
     disableNativeShare?: boolean;
     nativeShareOnly?: boolean;
+    /** 备份等可重试操作：取消或交接失败必须拒绝，成功也不代表已核对磁盘内容。 */
+    requireHandoff?: boolean;
 };
 
 /** android-shell 壳的 WebView UA 后缀标识（见 MainActivity.kt 的 userAgentString 拼接）。 */
@@ -89,10 +91,11 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
 }
 
 /** 分块把 Blob 交给壳写盘；返回 false 表示当前 APK 不支持分块。 */
-async function saveBlobInChunks(blob: Blob, filename: string, bridge: FloatShellBridge): Promise<boolean> {
+async function saveBlobInChunks(blob: Blob, filename: string, bridge: FloatShellBridge, strict = false): Promise<boolean> {
     if (blob.size <= 0) throw new Error("导出内容为空，未写入文件");
     if (!bridge.beginChunkedFile || !bridge.appendChunkedFile || !bridge.finishChunkedFile) return false;
     const token = bridge.beginChunkedFile(filename);
+    if (strict && (typeof token !== "string" || !token.trim())) throw new Error("无法开始写入，请检查存储空间和文件权限。");
     if (!token) return false;
     try {
         let offset = 0;
@@ -100,7 +103,8 @@ async function saveBlobInChunks(blob: Blob, filename: string, bridge: FloatShell
         while (offset < blob.size) {
             const end = Math.min(blob.size, offset + NATIVE_CHUNK_BYTES);
             const chunk = await blob.slice(offset, end).arrayBuffer();
-            if (!bridge.appendChunkedFile(token, arrayBufferToBase64(chunk))) {
+            const accepted = bridge.appendChunkedFile(token, arrayBufferToBase64(chunk));
+            if (strict ? accepted !== true : !accepted) {
                 throw new Error("原生写入分块失败");
             }
             offset = end;
@@ -110,7 +114,10 @@ async function saveBlobInChunks(blob: Blob, filename: string, bridge: FloatShell
                 emitDownloadNotice("info", `正在保存 ${filename}：${progress}%`);
             }
         }
-        return bridge.finishChunkedFile(token);
+        const saved = bridge.finishChunkedFile(token);
+        // 已打开过写入会话，结果不明时不要再用整包接口二次写入。
+        if (strict && saved !== true) throw new Error("未确认文件写入完成，请先检查下载目录。");
+        return saved;
     } catch (error) {
         bridge.abortChunkedFile?.(token);
         throw error;
@@ -118,6 +125,7 @@ async function saveBlobInChunks(blob: Blob, filename: string, bridge: FloatShell
 }
 
 async function downloadFileInternal(blob: Blob, filename: string, options: DownloadFileOptions = {}): Promise<void> {
+    const strict = options.requireHandoff === true;
     const url = URL.createObjectURL(blob);
     const anchorDownload = () => {
         const a = document.createElement("a");
@@ -150,6 +158,7 @@ async function downloadFileInternal(blob: Blob, filename: string, options: Downl
                 if (err instanceof DOMException && err.name === "AbortError") {
                     emitDownloadNotice("info", `已取消保存：${filename}`);
                     setTimeout(() => URL.revokeObjectURL(url), 1000);
+                    if (strict) throw err;
                     return;
                 }
                 // Any other failure (webview without real file-share support, lost user
@@ -158,41 +167,41 @@ async function downloadFileInternal(blob: Blob, filename: string, options: Downl
             }
         }
         setTimeout(() => URL.revokeObjectURL(url), 1000);
+        if (strict) throw new Error("未能打开系统分享，请检查浏览器支持后重试。");
         emitDownloadNotice("error", `${filename}：当前浏览器没有成功打开系统分享，请在 Safari 中重试，或导出轻量备份后再试。`);
         return;
     }
 
     // 壳环境中 blob: + a[download] 通常无法落盘，必须使用原生桥；失败时不再假装浏览器兜底成功。
     const shell = readFloatShellBridge();
+    if (strict && !shell && typeof navigator !== "undefined" && navigator.userAgent.includes(FLOAT_SHELL_UA_MARK)) {
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        throw new Error("未连接 APK 文件保存接口，请检查站点地址与应用版本。");
+    }
     if (shell) {
         if (!shell.saveBase64File) {
-            emitDownloadNotice("error", `${filename} 保存失败：当前 APK 没有文件保存能力，请更新到包含下载桥的版本。`);
             setTimeout(() => URL.revokeObjectURL(url), 1000);
+            if (strict) throw new Error("当前 APK 缺少文件保存接口。");
+            emitDownloadNotice("error", `${filename} 保存失败：当前 APK 没有文件保存能力，请更新到包含下载桥的版本。`);
             return;
         }
         try {
             // 优先分块：备份动辄几百 MB，整块 base64 会直接把 WebView 堆撑爆。
-            if (await saveBlobInChunks(blob, filename, shell)) {
-                emitDownloadNotice("success", `已保存到系统下载目录：${filename}`);
-                setTimeout(() => URL.revokeObjectURL(url), 1000);
-                return;
+            if (!(await saveBlobInChunks(blob, filename, shell, strict))) {
+                if (blob.size > 8 * 1024 * 1024) throw new Error("当前 APK 不支持大文件分块写入，请更新 APK 后重试。");
+                const accepted = shell.saveBase64File(filename, await blobToBase64(blob));
+                if (strict ? accepted !== true : !accepted) {
+                    throw new Error("Android 原生保存接口返回失败，请检查存储空间和文件权限。");
+                }
             }
-            if (blob.size > 8 * 1024 * 1024) {
-                emitDownloadNotice("error", `${filename} 保存失败：当前 APK 不支持大文件分块写入，请更新 APK 后重试。`);
-                setTimeout(() => URL.revokeObjectURL(url), 1000);
-                return;
-            }
-            const base64 = await blobToBase64(blob);
-            if (shell.saveBase64File(filename, base64)) {
-                emitDownloadNotice("success", `已保存到系统下载目录：${filename}`);
-                setTimeout(() => URL.revokeObjectURL(url), 1000);
-                return;
-            }
-            emitDownloadNotice("error", `${filename} 保存失败：Android 原生保存接口返回失败，请检查存储空间和文件权限。`);
+            if (strict) emitDownloadNotice("info", `已交给 APK 保存，请核对下载目录：${filename}`);
+            else emitDownloadNotice("success", `已保存到系统下载目录：${filename}`);
         } catch (error) {
+            if (strict) throw error;
             emitDownloadNotice("error", `${filename} 保存失败：${error instanceof Error ? error.message : "读取或写入文件时发生错误"}`);
+        } finally {
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
         }
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
         return;
     }
 
@@ -216,6 +225,7 @@ export async function downloadFile(blob: Blob, filename: string, options: Downlo
     try {
         await downloadFileInternal(blob, filename, options);
     } catch (error) {
+        if (options.requireHandoff && error instanceof DOMException && error.name === "AbortError") throw error;
         const reason = error instanceof Error ? error.message : "未知错误";
         emitDownloadNotice("error", `${filename} 下载失败：${reason}`);
         throw error;

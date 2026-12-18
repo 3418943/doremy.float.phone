@@ -1,0 +1,30 @@
+{
+  "baseline": "d0104ef79e73a5dff29844f76f28aae038b41590",
+  "scope": "source handlers + synthetic adapters only",
+  "node": "v24.24.0",
+  "architecture": "x64",
+  "pinnedFiles": 13,
+  "passed": 18,
+  "checks": [
+    "pinned_source_13",
+    "node_prod_listener_mock",
+    "missing_backend_rejected",
+    "guest_api_denied",
+    "mode_truth_table_local_user",
+    "no_invite_no_registration",
+    "expired_invite_no_registration",
+    "missing_rpc_legacy_path_detected",
+    "registration_rpc_cookie_and_hash",
+    "used_invite_rejected_by_rpc",
+    "existing_login_without_invite",
+    "session_refresh_and_gate",
+    "read_only_legacy_session_lookup",
+    "gate_rotation_needs_refresh",
+    "disabled_account_rejected",
+    "change_password_old_check_and_new_login",
+    "online_config_public_key_only",
+    "logout_revokes_synthetic_session_and_clears_cookies"
+  ],
+  "readiness": "NOT_ASSESSED",
+  "network": "no sockets, no live requests"
+}
