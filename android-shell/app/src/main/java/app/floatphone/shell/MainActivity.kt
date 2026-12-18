@@ -22,7 +22,6 @@ import android.provider.MediaStore
 import android.provider.Settings
 import android.util.Base64
 import java.io.OutputStream
-import java.util.concurrent.ConcurrentHashMap
 import android.view.WindowManager
 import android.view.Gravity
 import android.view.View
@@ -150,8 +149,19 @@ class MainActivity : AppCompatActivity() {
         val file: File?,
         val stream: OutputStream,
         var bytes: Long = 0L,
+        var terminal: Boolean = false,
     )
-    private val chunkedFileWrites = ConcurrentHashMap<String, ChunkedFileWrite>()
+    private val chunkedFileWrites = ChunkedWrites<ChunkedFileWrite> { discardChunk(it) }
+
+    private fun discardChunk(session: ChunkedFileWrite) {
+        synchronized(session) {
+            if (session.terminal) return
+            session.terminal = true
+            runCatching { session.stream.close() }
+        }
+        session.pending?.discardQuietly()
+        runCatching { session.file?.delete() }
+    }
 
     // Bound to exactly the row returned by this invocation's successful insert.
     @android.annotation.TargetApi(Build.VERSION_CODES.Q)
@@ -1510,6 +1520,8 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
     }
 
     override fun onDestroy() {
+        // Prevent racing bridge begins from transferring an open stream to a dead Activity.
+        chunkedFileWrites.stop()?.let { cleanup -> Thread(cleanup, "float-export-cleanup").start() }
         // Recovery mode intentionally returns before creating a WebView. Keep its
         // lifecycle safe: touching a lateinit WebView here would crash the recovery UI.
         if (::webView.isInitialized) {
@@ -2445,6 +2457,7 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
          */
         @JavascriptInterface
         fun beginChunkedFile(fileName: String): String {
+            if (!chunkedFileWrites.accepting()) return ""
             val safeName = fileName
                 .replace(Regex("[\\/:*?\"<>|]"), "_")
                 .trim()
@@ -2452,7 +2465,7 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
                 .take(120)
             return runCatching {
                 val token = UUID.randomUUID().toString()
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val session = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     val values = ContentValues().apply {
                         put(MediaStore.Downloads.DISPLAY_NAME, safeName)
                         put(MediaStore.Downloads.MIME_TYPE, guessMimeType(safeName))
@@ -2461,14 +2474,14 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
                     val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                         ?: return@runCatching ""
                     val pending = pendingDownload(uri)
-                    chunkedFileWrites[token] = ChunkedFileWrite(pending, null, pending.open())
+                    ChunkedFileWrite(pending, null, pending.open())
                 } else {
                     @Suppress("DEPRECATION")
                     val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
                     val item = LegacyDownload.openNew(dir, safeName)
-                    chunkedFileWrites[token] = ChunkedFileWrite(null, item.file, item.stream)
+                    ChunkedFileWrite(null, item.file, item.stream)
                 }
-                token
+                if (chunkedFileWrites.register(token, session)) token else ""
             }.getOrDefault("")
         }
 
@@ -2478,6 +2491,7 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
             return runCatching {
                 val bytes = Base64.decode(base64, Base64.DEFAULT)
                 synchronized(session) {
+                    if (session.terminal) return false
                     session.stream.write(bytes)
                     session.bytes += bytes.size
                 }
@@ -2487,9 +2501,10 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
 
         @JavascriptInterface
         fun finishChunkedFile(token: String): Boolean {
-            val session = chunkedFileWrites.remove(token) ?: return false
+            val session = chunkedFileWrites.take(token) ?: return false
             return runCatching {
                 synchronized(session) {
+                    session.terminal = true
                     val pending = session.pending
                     if (pending != null) {
                         pending.complete(session.stream) {
@@ -2510,10 +2525,8 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
 
         @JavascriptInterface
         fun abortChunkedFile(token: String) {
-            val session = chunkedFileWrites.remove(token) ?: return
-            runCatching { synchronized(session) { session.stream.close() } }
-            session.pending?.discardQuietly()
-            session.file?.delete()
+            val session = chunkedFileWrites.take(token) ?: return
+            discardChunk(session)
         }
 
         /**

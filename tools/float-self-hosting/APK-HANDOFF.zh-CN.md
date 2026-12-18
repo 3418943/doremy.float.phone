@@ -43,3 +43,15 @@ java -cp "$out" app.floatphone.shell.TestPendingDownload
 ```
 
 测试用合成存储提供方注入打开/写入/关闭/发布异常、0 行或多行回执、清理失败，验证两种导出流程均不会把失败当成成功。行数依据 [Android ContentResolver.update](https://developer.android.com/reference/android/content/ContentResolver#update(android.net.Uri,%20android.content.ContentValues,%20java.lang.String,%20java.lang.String[]))。这不是 Android 工程编译或真实 MediaStore 验收；真机仍需验证系统下载目录、ZIP 复开和恢复。
+
+### 壳 Activity 正常销毁时的分块清理
+
+页面尚未 finish/abort 就关闭时，Activity 立即禁止新会话、分离仍归它所有的会话，并在后台尽力关闭流，只丢弃本次创建的 pending 行或临时下载文件。并发打开晚到的文件会被拒绝并清理。已经由 finish 取得所有权的会话按原有发布/失败规则收尾，已经完成的备份不删除。调用方仍须核对手机实际文件。这不覆盖进程被硬杀、设备断电和系统拒绝删除；不扫描或清空公共下载目录。
+
+独立 JVM 所有权测试（不等于 Android 编译或实机）：
+
+```sh
+out=$(mktemp -d)
+javac -d "$out" android-shell/app/src/main/java/app/floatphone/shell/ChunkedWrites.java tools/float-self-hosting/TestChunkedWrites.java
+java -cp "$out" app.floatphone.shell.TestChunkedWrites
+```
