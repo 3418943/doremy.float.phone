@@ -5,7 +5,7 @@
 ## 出口：先证明文件真的存在
 
 1. Android 壳和浏览器各自导出一份，不互相替代。全量演练选择全部模块、取消排除媒体、动态图片保留全部；若原来有内容却报 0 条或读取异常，停下核查。选择设置时，本地 ZIP 可能含云服务连接信息和其他私密配置。只由本人离线保管，不发群、不传仓库、不上传在线校验工具。
-2. 区分「已生成」「系统已接手」「已落盘且可恢复」。从文件管理器找到实际 ZIP，复开并保留加密副本；同名文件要对时间、真实 ZIP 长度和本地哈希，不能拿清单里的模块大小当文件长度。用 [离线深检](../../docs/float-self-hosting/backup-rehearsal.zh-CN.md) 验证并抽查近期及较早的附件。不要仅凭通知或返回 true 签收；现有 Android 壳的分块和整包接口都没有核验 MediaStore 发布时的更新行数。
+2. 区分「已生成」「系统已接手」「已落盘且可恢复」。从文件管理器找到实际 ZIP，复开并保留加密副本；同名文件要对时间、真实 ZIP 长度和本地哈希，不能拿清单里的模块大小当文件长度。用 [离线深检](../../docs/float-self-hosting/backup-rehearsal.zh-CN.md) 验证并抽查近期及较早的附件。不要仅凭通知或返回 true 签收；本候选要求 Android 10+ 的整包和分块导出写完并关闭流、且发布自己新建的条目恰好更新一行，才报告成功；失败时仅尽力删除该条目。返回成功仍不等于文件管理器已见或备份可恢复。
 3. 仅在隔离的测试机或独立配置中恢复，先断开真实推送、同步和其他外发，禁止以测试名义把私密 ZIP 导到第三方站点。全部模块恢复应用干净目标；不把局部补缺视作完整迁移。导入后立即彻底退出并重新打开，核对聊天、角色、记忆、设置和媒体实际内容。检查新增、跳过、错误，不只看「导入完成」。保留旧入口与原件直至核对完成。
 
 ## 入口：能装、能登录、能找回是三回事
@@ -31,3 +31,15 @@ java -cp "$out" app.floatphone.shell.TestLegacyDownload
 ```
 
 这些测试只使用一次性目录与合成字节；不代表已在手机上验证了存储权限、文件管理器、WebView、实际导出的 ZIP 或覆盖安装。
+
+### Android 10+ 发布回执离线回归
+
+同样用临时类目录运行：
+
+```sh
+out=$(mktemp -d)
+javac -d "$out" android-shell/app/src/main/java/app/floatphone/shell/PendingDownload.java tools/float-self-hosting/TestPendingDownload.java
+java -cp "$out" app.floatphone.shell.TestPendingDownload
+```
+
+测试用合成存储提供方注入打开/写入/关闭/发布异常、0 行或多行回执、清理失败，验证两种导出流程均不会把失败当成成功。行数依据 [Android ContentResolver.update](https://developer.android.com/reference/android/content/ContentResolver#update(android.net.Uri,%20android.content.ContentValues,%20java.lang.String,%20java.lang.String[]))。这不是 Android 工程编译或真实 MediaStore 验收；真机仍需验证系统下载目录、ZIP 复开和恢复。

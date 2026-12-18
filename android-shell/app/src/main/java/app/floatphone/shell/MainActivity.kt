@@ -146,12 +146,23 @@ class MainActivity : AppCompatActivity() {
 
     /** 大文件分块写入会话：避免一次把几百 MB 的 Base64 字符串塞进 JS Bridge。 */
     private data class ChunkedFileWrite(
-        val uri: Uri?,
+        val pending: PendingDownload?,
         val file: File?,
         val stream: OutputStream,
         var bytes: Long = 0L,
     )
     private val chunkedFileWrites = ConcurrentHashMap<String, ChunkedFileWrite>()
+
+    // Bound to exactly the row returned by this invocation's successful insert.
+    @android.annotation.TargetApi(Build.VERSION_CODES.Q)
+    private fun pendingDownload(uri: Uri): PendingDownload = object : PendingDownload() {
+        override fun openStream(): OutputStream? = contentResolver.openOutputStream(uri)
+        override fun publish(): Int {
+            val values = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+            return contentResolver.update(uri, values, null, null)
+        }
+        override fun discard() { contentResolver.delete(uri, null, null) }
+    }
     private var recoveryOverlay: View? = null
     private var recoveryBoot = false
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
@@ -2399,11 +2410,8 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
                 }
                 val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                     ?: return@runCatching false
-                contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
-                    ?: return@runCatching false
-                values.clear()
-                values.put(MediaStore.Downloads.IS_PENDING, 0)
-                contentResolver.update(uri, values, null, null)
+                val pending = pendingDownload(uri)
+                pending.complete(pending.open()) { it.write(bytes) }
             } else {
                 @Suppress("DEPRECATION")
                 val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
@@ -2452,9 +2460,8 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
                     }
                     val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                         ?: return@runCatching ""
-                    val stream = contentResolver.openOutputStream(uri)
-                        ?: run { contentResolver.delete(uri, null, null); return@runCatching "" }
-                    chunkedFileWrites[token] = ChunkedFileWrite(uri, null, stream)
+                    val pending = pendingDownload(uri)
+                    chunkedFileWrites[token] = ChunkedFileWrite(pending, null, pending.open())
                 } else {
                     @Suppress("DEPRECATION")
                     val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
@@ -2482,16 +2489,21 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
         fun finishChunkedFile(token: String): Boolean {
             val session = chunkedFileWrites.remove(token) ?: return false
             return runCatching {
-                synchronized(session) { session.stream.use { it.flush() } }
-                if (session.bytes <= 0L) throw IllegalStateException("没有写入任何字节")
-                val uri = session.uri
-                if (uri != null) {
-                    val values = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
-                    contentResolver.update(uri, values, null, null)
+                synchronized(session) {
+                    val pending = session.pending
+                    if (pending != null) {
+                        pending.complete(session.stream) {
+                            check(session.bytes > 0L) { "没有写入任何字节" }
+                            it.flush()
+                        }
+                    } else {
+                        session.stream.use { it.flush() }
+                        check(session.bytes > 0L) { "没有写入任何字节" }
+                    }
                 }
                 true
             }.onFailure {
-                session.uri?.let { uri -> runCatching { contentResolver.delete(uri, null, null) } }
+                // PendingDownload already tried to discard its own failed row.
                 session.file?.delete()
             }.getOrDefault(false)
         }
@@ -2500,7 +2512,7 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
         fun abortChunkedFile(token: String) {
             val session = chunkedFileWrites.remove(token) ?: return
             runCatching { synchronized(session) { session.stream.close() } }
-            session.uri?.let { uri -> runCatching { contentResolver.delete(uri, null, null) } }
+            session.pending?.discardQuietly()
             session.file?.delete()
         }
 
