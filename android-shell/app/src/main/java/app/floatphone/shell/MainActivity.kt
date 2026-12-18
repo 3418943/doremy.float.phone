@@ -2407,8 +2407,13 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
             } else {
                 @Suppress("DEPRECATION")
                 val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-                if (!dir.exists()) dir.mkdirs()
-                FileOutputStream(File(dir, safeName)).use { it.write(bytes) }
+                val item = LegacyDownload.openNew(dir, safeName)
+                try {
+                    item.stream.use { it.write(bytes) }
+                } catch (error: Throwable) {
+                    runCatching { item.file.delete() }
+                    throw error
+                }
             }
             true
             }.onFailure { error ->
@@ -2453,9 +2458,8 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
                 } else {
                     @Suppress("DEPRECATION")
                     val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-                    if (!dir.exists()) dir.mkdirs()
-                    val file = File(dir, safeName)
-                    chunkedFileWrites[token] = ChunkedFileWrite(null, file, FileOutputStream(file))
+                    val item = LegacyDownload.openNew(dir, safeName)
+                    chunkedFileWrites[token] = ChunkedFileWrite(null, item.file, item.stream)
                 }
                 token
             }.getOrDefault("")
@@ -2478,7 +2482,7 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
         fun finishChunkedFile(token: String): Boolean {
             val session = chunkedFileWrites.remove(token) ?: return false
             return runCatching {
-                synchronized(session) { session.stream.flush(); session.stream.close() }
+                synchronized(session) { session.stream.use { it.flush() } }
                 if (session.bytes <= 0L) throw IllegalStateException("没有写入任何字节")
                 val uri = session.uri
                 if (uri != null) {

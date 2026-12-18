@@ -19,3 +19,15 @@
 Node 24.24.0、外部测试依赖 Playwright 和 Chromium。在项目根目录设置 `FLOAT_TEST_CHROMIUM` 为测试 Chromium 的绝对路径；如测试依赖另装，可用 `NODE_PATH` 指向对应依赖目录。运行 `node tools/float-self-hosting/test-device-handoff.mjs`。使用源文件中的待保存处理函数、ZIP 下载包装及下载模块，模拟状态更新、原生桥、浏览器点击和分享返回；未启动完整设置页或 Android 系统。旧包缺桥、分块失败、旧接口拒绝、分享取消、浏览器拒绝均保留待保存文件，交接成功只提醒核对。另按 [浏览器恢复演练](DEVICE-RECOVERY.zh-CN.md) 验证离线来源隔离及重启。
 
 Android 官方资料：[覆盖安装要求](https://developer.android.com/google/play/app-updates)、[查看包标识和版本](https://developer.android.com/tools/apkanalyzer)、[核验签名](https://developer.android.com/tools/apksigner)、[自动备份限制](https://developer.android.com/identity/data/autobackup)。
+
+### Android 8/9 同名备份离线回归
+
+旧系统的整包和分块保存都在公共下载目录用 `CREATE_NEW` 申请新文件。同名时依次尝试如 `备份 (1).zip`，到达上限或其他写入错误会拒绝，而不是覆盖或删除旧文件。Android 10+ 的 MediaStore 路径不使用这段代码。仓库根目录运行：
+
+```sh
+out=$(mktemp -d)
+javac -d "$out" android-shell/app/src/main/java/app/floatphone/shell/LegacyDownload.java tools/float-self-hosting/TestLegacyDownload.java
+java -cp "$out" app.floatphone.shell.TestLegacyDownload
+```
+
+这些测试只使用一次性目录与合成字节；不代表已在手机上验证了存储权限、文件管理器、WebView、实际导出的 ZIP 或覆盖安装。
